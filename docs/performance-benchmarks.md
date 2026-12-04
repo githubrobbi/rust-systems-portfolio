@@ -6,7 +6,7 @@
 
 ## Executive Summary
 
-TTAPI demonstrates **world-class performance** through aggressive parallelization, intelligent caching, and zero-copy data processing. Built with Rust's safety guarantees and Tokio's async runtime, it processes **millions of rows** in seconds while maintaining **sub-millisecond latency** for cached operations.
+TTAPI gets its speed from parallel collection, caching and zero-copy data processing. Built on Rust and Tokio's async runtime, it processes **millions of rows** in seconds.
 
 ### Key Performance Indicators
 
@@ -265,7 +265,7 @@ time tt
 
 ## Conclusion
 
-TTAPI achieves **world-class performance** through:
+Where the performance comes from:
 - **23x faster** end-to-end pipeline with intelligent caching
 - **590x faster** symbol data collection on cache hits
 - **438,000 rows/second** MetaStock import throughput

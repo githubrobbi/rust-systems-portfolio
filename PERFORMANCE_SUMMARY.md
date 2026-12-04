@@ -196,7 +196,7 @@
 
 **Robert Nio**  
 Rust Systems Engineer  
-[GitHub](https://github.com/githubrobbi) | [LinkedIn](https://linkedin.com/in/robertnio)
+[GitHub](https://github.com/githubrobbi) | [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
 
 ---
 

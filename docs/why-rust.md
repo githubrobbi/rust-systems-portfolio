@@ -301,5 +301,5 @@ let volatility = price * 0.01;
 - **Fearless concurrency** with ownership system (no data races)
 - **Production-grade reliability** with panic-free APIs
 
-**The result:** A world-class financial data platform with performance, safety, and maintainability.
+**The result:** a financial data platform that is fast, safe and maintainable.
 

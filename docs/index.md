@@ -1,12 +1,12 @@
 # Rust Systems Portfolio — Robert Nio
 
-**World-class Rust systems programming: safety, performance, and production-grade architecture.**
+Public-safe material from my Rust systems work: how it is built, what was measured and how.
 
 ---
 
 ## TTAPI — High-Performance Financial Data Platform
 
-A **production-grade Rust application** demonstrating mastery of async/await concurrency, zero-copy data processing, and fault-tolerant systems design.
+The Rust workspace my own trading firm runs on: market-data collection, dataset preparation and options analytics. The code is private; the [one-pager](ttapi-one-pager.md) is the place to start.
 
 ### Key Highlights
 
@@ -121,34 +121,11 @@ A **production-grade Rust application** demonstrating mastery of async/await con
 
 ---
 
-## Key Differentiators
-
-### vs. Python/Pandas
-
-| Feature | TTAPI (Rust) | Python/Pandas |
-|---------|--------------|---------------|
-| Symbol collection (507) | 52s | 2+ hours |
-| EOD processing (29M rows) | 146s | 30+ minutes |
-| Memory usage | 2.4 GB | 20+ GB |
-| Concurrent requests | 100 | 10-20 |
-| Type safety | Compile-time | Runtime |
-
-### vs. Typical Rust Projects
-
-✅ **Workspace architecture** (Polars-inspired domain separation)
-✅ **≥90% test coverage** (most projects: 50-70%)
-✅ **Zero clippy::pedantic warnings** (most projects: allow some)
-✅ **Benchmark suites** (criterion/divan with CI gates)
-✅ **Production-grade error handling** (circuit breakers, retries, backoff)
-✅ **Intelligent caching** (TTL-based with dependency tracking)
-
----
-
 ## Contact
 
 **Robert Nio**
-Rust Systems Engineer
-[GitHub](https://github.com/githubrobbi) | [LinkedIn](https://linkedin.com/in/robertnio)
+Senior Rust Engineer
+[GitHub](https://github.com/githubrobbi) | [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
 
 ---
 

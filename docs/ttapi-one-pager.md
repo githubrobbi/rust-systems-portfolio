@@ -1,224 +1,123 @@
-# TTAPI — Architecture One-Pager
+---
+title: "TTAPI: options analytics and market data in Rust"
+description: "Public overview of TTAPI, a private multi-crate Rust workspace for options analytics and market data: how it is built, what was measured and how."
+image: /assets/social/ttapi-card.png
+---
 
-**High-performance financial data platform built with Rust**
+# TTAPI: options analytics and market data in Rust
 
-**Author:** Robert Nio  •  **Updated:** 2025-11-14
+**Author:** Robert Nio · **Updated:** 2026-12-04
+
+TTAPI is the Rust workspace that my own trading firm, SKY, LLC, runs on. It collects market data, builds the datasets and computes the options analytics. The code is private; this page is the public overview of how it is built, what was measured and how it was measured.
 
 ---
 
-## What It Is
+## In short
 
-TTAPI is a **production-grade Rust application** for financial data collection, processing, and analysis. It demonstrates world-class systems programming with:
-
-- **23x faster** end-to-end pipeline with intelligent caching
-- **438,000 rows/second** data import throughput
-- **8x more memory efficient** than Python/Pandas equivalents
-- **100 concurrent requests** with semaphore-based backpressure
-- **Zero-copy data processing** with Polars' columnar format
+- It began as the replacement for a Python workflow that took about two hours over roughly 1.3 million option contracts. The multithreaded Rust and Polars engine does that work in under a second.
+- The whole data pipeline runs in 3 m 2 s from an empty cache and in 7.8 s from a warm one, on a laptop.
+- End-of-day history is imported at 438,000 rows a second (27.6 million rows).
+- Market data is collected with up to 100 requests in flight, held by a semaphore, with a circuit breaker for each endpoint.
 
 ---
 
-## Architecture
+## Measured
 
-### Workspace Structure (Polars-Inspired)
+Numbers without a method are just marketing, so here is the method. Both runs below were made on 2025-11-13 on an Apple M1 Pro (8 cores, 16 GB RAM) and recorded on video: the first starts from an empty cache, the second follows it directly. The recordings are on the [demo page](demo/ttapi-demo-script.md).
 
-**5 domain-separated crates:**
+| Stage | Empty cache | Warm cache | Ratio |
+|---|---|---|---|
+| Whole pipeline | 3 m 2 s | 7.8 s | 23x |
+| Symbol data (507 symbols) | 52 s | 88 ms | 590x |
+| End-of-day processing (29.2 million rows) | 2 m 26 s | 4 s | 36x |
+| Core data | 16 s | 91 ms | 176x |
 
-1. **`ttapi-core`** — Core types, errors, configuration, TTL utilities
-2. **`ttapi-client`** — HTTP client, OAuth2, circuit breakers, API wrappers
-3. **`ttapi-platform`** — Business logic, data processing, caching
-4. **`ttapi-polars`** — Polars extensions and LazyFrame utilities
-5. **`ttapi-onboarding`** — CLI interface with console grid UI
+The warm-cache column measures the cache, not faster computation: a stage is skipped when its inputs have not changed. The empty-cache column is the one to compare with other tools.
 
-**Layering:** `onboarding` → `platform` → `client` → `core`
+Throughput in the empty-cache run:
 
-**Benefits:**
-- Parallel compilation (faster incremental builds)
-- Dependency isolation (CLI changes don't recompile platform)
-- Reusable components (platform can be used as a library)
+| Operation | Scale | Throughput |
+|---|---|---|
+| Symbol collection | 22,348 symbols | 8,608 symbols/s |
+| End-of-day import (MetaStock CSV) | 27.6 million rows | 438,000 rows/s |
+| Parquet load | 2.69 GB | 690 MB/s |
+| Statistical analysis | 29.2 million rows | 7.3 million rows/s |
 
----
-
-## Performance Highlights
-
-### Real-World Benchmarks
-
-| Operation | Cold Run | Cached Run | Speedup |
-|-----------|----------|------------|---------|
-| **Total Pipeline** | 3m 2s | 7.8s | **23x** |
-| **Symbol Data** (507 symbols) | 52s | 88ms | **590x** |
-| **EOD Processing** (29M rows) | 2m 26s | 4s | **36x** |
-| **Core Data** | 16s | 91ms | **176x** |
-
-### Throughput Analysis
-
-- **Symbol collection**: 8,608 symbols/second
-- **MetaStock import**: 438,000 rows/second
-- **Parquet load**: 690 MB/second
-- **Statistical analysis**: 7.3M rows/second
-
-### Resource Utilization
-
-- **Peak memory**: 2.4 GB (8x more efficient than Python/Pandas)
-- **CPU utilization**: 800% (8 cores fully utilized)
-- **Concurrent requests**: 100 (vs. 10-20 for Python)
+Peak memory in that run was 2.4 GB.
 
 ---
 
-## Technical Excellence
+## How it is built
 
-### Async/Await Concurrency (Tokio)
+### Workspace
 
-- **Work-stealing scheduler**: M:N threading (M tasks on N OS threads)
-- **Semaphore-based backpressure**: Max 100 concurrent requests
-- **Structured task management**: Graceful shutdown with cancellation tokens
-- **WebSocket streaming**: dxFeed quote collection with automatic reconnection
+The data pipeline shown here is five crates, each depending only on the ones below it:
 
-### Zero-Copy Data Processing (Polars)
+1. `ttapi-core`: types, errors, configuration, time-to-live utilities
+2. `ttapi-client`: HTTP client, OAuth2, circuit breakers, API wrappers
+3. `ttapi-platform`: data processing, caching, business logic
+4. `ttapi-polars`: the Polars code, kept in one crate so the rest does not recompile with it
+5. `ttapi-onboarding`: the command-line program with its console grid
 
-- **Columnar format**: 10x better memory efficiency than row-based
-- **LazyFrame query optimization**: Build query plan, optimize, execute once
-- **Memory-mapped Parquet**: Direct disk-to-memory mapping (no intermediate buffers)
-- **SIMD operations**: Vectorized statistical analysis
+The workspace has grown since (eleven crates today); the layering rule is the same.
 
-### Intelligent Caching (TTL-Based)
+### Concurrency (Tokio)
 
-- **Automatic invalidation**: No manual cache management
-- **Dependency tracking**: Downstream data auto-refreshes when upstream changes
-- **Dual-format persistence**: Parquet (analytics) + CSV (debugging)
-- **Background I/O**: Compute continues while writing to disk
+- A semaphore bounds the requests in flight, so the collector stays inside the API's rate limits instead of discovering them.
+- Shutdown is deterministic: tasks are cancelled through cancellation tokens and awaited.
+- Quotes arrive over a WebSocket stream that reconnects by itself.
 
-### Circuit Breakers & Resilience
+### Data processing (Polars)
 
-- **Per-endpoint tracking**: TastyTrade and dxFeed tracked separately
-- **Exponential backoff with jitter**: 100ms → 400ms → 800ms (randomized)
-- **Graceful degradation**: 20% missing data? Keep processing!
-- **HTTP/2 GOAWAY handling**: Automatic connection pool refresh
+- Columnar data and lazy queries: the query plan is built, optimized and executed once.
+- Parquet files are memory-mapped, so loading does not copy through intermediate buffers.
+- Every dataset is written twice, as Parquet for analytics and as CSV for reading by eye, on a background pool so that computation does not wait for the disk. Writes go to a temporary file and are renamed into place, so a crash leaves no half-written file.
 
----
+### Caching
 
-## Code Quality
+- Each dataset has a time to live, and a dataset is rebuilt when one it depends on has changed. Nothing is invalidated by hand.
 
-### Standards (Rust Excellence Playbook 2025)
+### Resilience
 
-✅ **≥90% test coverage** (llvm-cov with HTML reports)
-✅ **Zero clippy::pedantic warnings** (strict linting)
-✅ **File headers** (copyright, license, description)
-✅ **Panic-free public APIs** (all errors are `Result<T, E>`)
-✅ **Benchmark suites** (criterion/divan with flamegraphs)
-✅ **Structured logging** (tracing with request IDs)
+- A circuit breaker for each endpoint, so a failing data source does not stall the others.
+- Retries with exponential backoff and jitter.
+- HTTP/2 GOAWAY is handled by refreshing the connection pool.
+- A run continues when part of the data is missing.
 
-### Error Handling
+### Data sources
 
-- **Type-safe errors**: `thiserror` with `TTError` hierarchy
-- **Explicit propagation**: `?` operator makes error flow visible
-- **No null pointers**: `Option<T>` forces handling of missing values
-- **Compile-time safety**: All errors caught before runtime
-
-### Testing & Validation
-
-- **Unit tests**: `cargo nextest` with parallel execution
-- **Integration tests**: Real API calls with circuit breaker validation
-- **Property tests**: `proptest` for edge case discovery
-- **Golden files**: Snapshot testing for data transformations
+1. Broker REST API: market data, symbols, accounts, option chains
+2. dxFeed WebSocket: streaming quotes
+3. MetaStock CSV: end-of-day history
 
 ---
 
-## Data Pipeline
+## Quality gates
 
-### Sources
-
-1. **TastyTrade REST API** — Market data, symbols, accounts, option chains
-2. **dxFeed WebSocket** — Real-time streaming quotes
-3. **MetaStock CSV** — Historical EOD data (27.6M rows)
-
-### Processing
-
-1. **Parallel collection**: 100 concurrent API requests
-2. **Lazy evaluation**: Polars builds query plan, optimizes, executes once
-3. **Deduplication**: Remove 130k duplicate rows across sources
-4. **Statistical analysis**: Volatility, returns, confidence intervals
-
-### Persistence
-
-1. **Parquet format**: Columnar storage for analytics (2.69 GB)
-2. **CSV format**: Human-readable debugging (dual-format)
-3. **Background I/O**: Dedicated thread pool (compute doesn't block)
-4. **Atomic writes**: Temp file → rename (crash-safe)
+- Clippy's pedantic, nursery and cargo lint groups are set to deny for the whole workspace; `unwrap`, `expect` and `panic` are denied outside tests.
+- Errors are typed (`thiserror`), and public functions return `Result` instead of panicking.
+- Tests run under `cargo nextest`: unit tests, integration tests of the circuit breakers, property tests (`proptest`) and snapshot tests of data transformations.
+- Benchmarks (Criterion and Divan) come before optimization, not after.
+- Structured logging with `tracing`: errors on the terminal, the full trace in a file.
 
 ---
 
-## Observability
+## More
 
-### Console Grid UI
-
-- **Rigid grid layout**: Core Data, Symbol Data, EOD Data, Math
-- **In-place progress updates**: Overwrite same line (no scroll spam)
-- **Percentage completion**: Real-time progress (e.g., "2800 of 6890 (40.6%)")
-- **Cache indicators**: "SKIPPED (cached)" vs. "START/DONE"
-
-### Structured Logging
-
-- **Tracing framework**: Terminal (error level) + file (trace level)
-- **Request IDs**: Track operations across async boundaries
-- **Performance metrics**: Timing, throughput, memory usage
-- **Error context**: Full stack traces with source locations
-
----
-
-## Demo Videos
-
-🎥 [**Watch Demo Videos**](demo/ttapi-demo-script.md) — See cold run (3m 2s) vs. cached run (7.8s)
-
-**Video 1: Initial Run** (8.4 MB)
-- Full data collection pipeline from scratch
-- 29.2M rows imported at 438k rows/second
-- 507 S&P 500 symbols with option chains
-
-**Video 2: Cached Run** (3.1 MB)
-- Same pipeline with TTL-based cache hits
-- 23x faster (7.8s vs. 3m 2s)
-- 100% cache hit rate
-
----
-
-## Additional Documentation
-
-📊 [**Performance Benchmarks**](performance-benchmarks.md) — Detailed metrics and throughput analysis
-🏗️ [**Rust Excellence**](rust-excellence.md) — Architecture deep-dive with code examples
-🔍 [**Architecture Deep Dive**](architecture-deep-dive.md) — System diagrams and data flow
-⚖️ [**Why Rust?**](why-rust.md) — Technology comparison (Rust vs. Python/C++/Go)
-
----
-
-## Key Differentiators
-
-### vs. Python/Pandas
-- **40x faster** end-to-end pipeline
-- **8x more memory efficient**
-- **Compile-time type safety** (zero runtime errors)
-- **Fearless concurrency** (no GIL, no data races)
-
-### vs. C++
-- **Memory safety without GC** (ownership system)
-- **No data races** (borrow checker guarantees)
-- **Modern tooling** (Cargo handles builds, deps, tests, benchmarks)
-
-### vs. Go
-- **No GC pauses** (critical for low-latency systems)
-- **Zero-copy data processing** (ownership enables memory-mapped files)
-- **Stronger type safety** (no nil pointers)
+- [Demo recordings](demo/ttapi-demo-script.md): the two runs measured above
+- [Panic-Free Rust APIs](posts/panic-free-rust-apis.md)
+- [Bench-First Rust Development](posts/bench-first-rust-development.md)
+- Earlier, longer write-ups from November 2025: [performance benchmarks](performance-benchmarks.md), [architecture deep dive](architecture-deep-dive.md)
 
 ---
 
 ## Contact
 
-**Robert Nio**
-Rust Systems Engineer
-[GitHub](https://github.com/githubrobbi) | [LinkedIn](https://linkedin.com/in/robertnio)
+**Robert Nio**, Senior Rust Engineer
+[GitHub](https://github.com/githubrobbi) · [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
 
 ---
 
-**Note:** TTAPI source code is private. This documentation showcases architecture and performance with public-safe information.
+The TTAPI source code is private. This page contains no proprietary code.
 
-**Copyright © 2025 SKY, LLC. All rights reserved.**
+Copyright © 2025-2026 SKY, LLC. All rights reserved.

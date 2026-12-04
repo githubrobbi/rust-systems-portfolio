@@ -1,6 +1,6 @@
 # Architecture Deep Dive — TTAPI
 
-**A comprehensive look at the design decisions, patterns, and trade-offs in a world-class Rust system.**
+**The design decisions, patterns and trade-offs in the TTAPI workspace.**
 
 ---
 
@@ -411,5 +411,5 @@ TTAPI's architecture demonstrates:
 - **Circuit breakers** for fault tolerance
 - **Type-safe error handling** for production reliability
 
-Built with **Rust's safety guarantees** and **world-class performance**.
+Built on **Rust's safety guarantees**.
 
