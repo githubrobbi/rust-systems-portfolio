@@ -1,276 +1,154 @@
-# Performance Benchmarks — TTAPI
+---
+title: "TTAPI: how the numbers were measured"
+description: "Method page for the TTAPI figures on this site: the two recorded runs of 2025-11-13, the step timings as the program printed them, how each quoted figure is derived and what the measurement does not show."
+image: /assets/social/ttapi-card.png
+---
 
-**Real-world performance metrics from a production-grade Rust financial data platform.**
+# TTAPI: how the numbers were measured
+
+**Author:** Robert Nio · **Updated:** 2026-12-04 · **Measured:** 2025-11-13
+
+Every TTAPI performance figure on this site comes from two runs of the data pipeline made on 2025-11-13. This page says what was run, shows the timings the program printed, derives each quoted figure from them and lists what the measurement does not show.
 
 ---
 
-## Executive Summary
+## What was run
 
-TTAPI gets its speed from parallel collection, caching and zero-copy data processing. Built on Rust and Tokio's async runtime, it processes **millions of rows** in seconds.
-
-### Key Performance Indicators
-
-| Metric | Cold Run | Cached Run | Speedup |
-|--------|----------|------------|---------|
-| **Total Pipeline** | 3m 2s | 7.8s | **23x faster** |
-| **Symbol Data Collection** | 52s | 88ms | **590x faster** |
-| **EOD Data Processing** | 2m 26s | 4s | **36x faster** |
-| **Core Data Collection** | 16s | 91ms | **176x faster** |
+- **Program:** `tt`, the command-line program of the TTAPI workspace, as a release build of version 0.1.281.
+- **Machine:** Apple M1 Pro, 8 cores, 16 GB RAM.
+- **Work:** the whole data pipeline against the live data sources: session setup, core reference data, per-symbol data for a list of 507 symbols (the S&P 500 list in use that day), end-of-day history from 15,798 MetaStock CSV files complemented with rows from dxFeed, and a final set of quotes.
+- **First run:** started with an empty cache.
+- **Second run:** started 55 seconds after the first one had finished, with everything the first run had written still on disk.
+- **Timing:** the program times each step itself and prints the duration at the end of the step's line. Those printed durations are the measurement. Nothing on this page was timed by hand or by an external tool.
+- **Record:** both runs were recorded on video. The recordings are on the [demo page](demo/ttapi-demo-script.md).
 
 ---
 
-## Detailed Performance Breakdown
+## Result by phase
 
-### 1. Core Data Collection (Parallel Execution)
+| Phase | First run (empty cache) | Second run (warm cache) |
+|---|---|---|
+| Session setup: HTTP client, OAuth2 token | 1.9 s | 2.0 s |
+| Core data: accounts, symbol list, trading calendar | 6.3 s | 93 ms |
+| Symbol data for 507 symbols | 25.2 s | 85 ms |
+| End-of-day history, 29.25 million rows | 2 m 26.7 s | 4.0 s |
+| Final quotes for 501 symbols | 1.7 s | 1.7 s |
+| **Whole run, as printed by the program** | **3 m 2 s** | **7.86 s** |
 
-**Cold Run (First Execution):**
-```
-DONE : Getting ACCOUNTS data          4 accounts         1.797s
-DONE : Getting SYMBOLS                22,348 symbols     2.596s
-DONE : Getting Trading days           76,109 days        6.274s
-DONE : Getting Holidays               164 holidays       1.190s
-DONE : Computing Last Trading Days    4,205 dates        4.205ms
-DONE : Building Unified Calendar      110,080 dates      25.286ms
-DONE : Computing Expiration Series    171,150 rows       15.404ms
-```
-**Total: ~16 seconds** (parallel execution, limited by slowest task)
+The warm-cache column measures the cache and not faster computation. In the second run a step is skipped, or answered from a file on disk, when its inputs have not changed. The first-run column is the one to compare with other tools.
 
-**Cached Run (TTL-based cache hits):**
-```
-DONE : Getting ACCOUNTS data          4 accounts         31.364ms
-DONE : Getting SYMBOLS                22,348 symbols     12.675ms
-DONE : Getting Trading days           76,109 days        31.403ms
-DONE : Getting Holidays               164 holidays       7.881ms
-DONE : Computing Last Trading Days    4,205 dates        8.182ms
-DONE : Building Unified Calendar      110,080 dates      1.691ms
-DONE : Computing Expiration Series    cache ok           24.208ns
-```
-**Total: ~91 milliseconds** — **176x faster** than cold run
+How the phase times are derived from the step timings below:
 
-**Key Insights:**
-- **Parallel execution**: All tasks run concurrently using Tokio's work-stealing scheduler
-- **TTL-based caching**: Automatic cache invalidation (no manual cache management)
-- **Sub-millisecond calendar builds**: Lazy evaluation with Polars LazyFrames
-- **Nanosecond cache checks**: Expiration series cache hit in 24 nanoseconds
+- In the first run the steps of the core-data phase run concurrently, and so do the steps of the symbol-data phase. The phase time is therefore the time of its longest step (6.274 s and 25.235 s). The timestamps that the program prints with each line agree with that.
+- The end-of-day steps run one after the other and are added up (146.7 s). Clean-up and persisting finish in the same second and overlap, so they are counted once.
+- In the second run the steps are added up.
+- As a check, the phases add up to 181.7 s for the first run and 7.86 s for the second. The program printed 3 m 2 s and 7 s 857 ms.
 
 ---
 
-### 2. Symbol Data Collection (507 Symbols, S&P 500)
+## Step timings as printed
 
-**Cold Run:**
-```
-DONE : Getting Market Metric Data     503 symbols (0.7% missing)    5,953 points    2.666s
-DONE : Getting Instrument Equities    503 symbols (0.7% missing)    1,006 points    5.474s
-DONE : Getting Stock Quotes           501 symbols (1.1% missing)    501 quotes      5.790s
-DONE : Getting Dividends Data         426 symbols (15.9% missing)   45,670 points   15.235s
-DONE : Getting Earnings Data          502 symbols (0.9% missing)    63,873 points   18.014s
-DONE : Getting Option Chains          498 symbols (1.7% missing)    251,377 points  25.235s
-```
-**Total: ~52 seconds** for 368,380 data points
+The program prints durations of a minute or more in whole seconds and shorter ones to the microsecond or finer. Values below one second are rounded here to a tenth of a millisecond.
 
-**Cached Run:**
-```
-DONE : Getting Market Metric Data     503 symbols (0.7% missing)    5,953 points    16.294ms
-DONE : Getting Instrument Equities    503 symbols (0.7% missing)    1,006 points    16.344ms
-DONE : Getting Stock Quotes           501 symbols (1.1% missing)    501 quotes      16.336ms
-DONE : Getting Dividends Data         426 symbols (15.9% missing)   45,670 points   16.302ms
-DONE : Getting Earnings Data          502 symbols (0.9% missing)    63,873 points   3.745ms
-DONE : Getting Option Chains          498 symbols (1.7% missing)    251,377 points  16.175ms
-```
-**Total: ~88 milliseconds** — **590x faster** than cold run
+### Core data
 
-**Key Insights:**
-- **Graceful degradation**: 15.9% missing dividend data doesn't stop processing
-- **Massive parallelization**: 507 symbols processed concurrently (semaphore-limited to 100)
-- **Option chains at scale**: 251,377 data points collected in 25 seconds (cold) or 16ms (cached)
-- **Consistent cache performance**: All cached operations complete in ~16ms regardless of data size
+| Step | Items | First run | Second run |
+|---|---|---|---|
+| Accounts | | 1.797 s | 31.4 ms |
+| Symbol list | 22,348 symbols | 2.596 s | 12.7 ms |
+| Trading days | 76,109 days | 6.274 s | 31.4 ms |
+| Holidays | 164 holidays | 1.190 s | 7.9 ms |
+| Last trading days (computed) | 4,205 dates | 4.2 ms | 8.2 ms |
+| Unified calendar (built) | 110,080 dates | 25.3 ms | 1.7 ms |
+| Expiration series (computed) | 171,150 rows | 15.4 ms | cache check, 24 µs |
 
----
+### Symbol data (507 symbols requested)
 
-### 3. EOD Data Processing (9,158 Symbols, 29M Rows)
+| Step | Symbols with data | Data points | First run | Second run |
+|---|---|---|---|---|
+| Market metrics | 503 | 5,953 | 2.666 s | 16.3 ms |
+| Instrument data | 503 | 1,006 | 5.474 s | 16.3 ms |
+| Stock quotes | 501 | 501 | 5.790 s | 16.3 ms |
+| Dividends | 426 | 45,670 | 15.235 s | 16.3 ms |
+| Earnings | 502 | 63,873 | 18.014 s | 3.7 ms |
+| Option chains | 498 | 251,377 | 25.235 s | 16.2 ms |
 
-**Cold Run (Hybrid MetaStock + dxFeed):**
-```
-DONE : Scanned MetaStock CSV files    15,798 found                  179.484ms
-DONE : Imported MetaStock Data        9,149 symbols    27,671,139 rows    1m 3s
-DONE : Got dxFeed complement data     9,149 symbols    1,710,842 rows     1m 3s
-DONE : Cleaned Data cleanup           130,143 rows removed               16.740s
-DONE : Persisted unified snapshot     9,158 symbols    29,251,838 rows    16.736s
-DONE : Loaded EOD data                9,158 symbols    2.69 GB            3.746s
-```
-**Total: ~2 minutes 26 seconds** for 29.2M rows
+Together these are 368,380 data points. When the API returns nothing for a symbol, the step counts it as missing, prints the share and goes on.
 
-**Cached Run:**
-```
-DONE : SKIPPED Scanning               using cached data              761.917ns
-DONE : SKIPPED MetaStock import       using cached data              761.917ns
-DONE : SKIPPED dxFeed complement      using cached data              761.917ns
-DONE : SKIPPED Cleanup                using cached data              761.917ns
-DONE : SKIPPED Persistence            using cached data              761.917ns
-DONE : Loaded MetaStock/dxFeed data   9,158 symbols    2.69 GB       3.978s
-```
-**Total: ~4 seconds** — **36x faster** than cold run
+### End-of-day history
 
-**Key Insights:**
-- **Hybrid data sources**: Combines historical MetaStock CSVs with live dxFeed data
-- **Massive throughput**: 27.6M rows imported in 63 seconds = **438,000 rows/second**
-- **Intelligent deduplication**: 130,143 duplicate rows removed during cleanup
-- **Parquet efficiency**: 2.69 GB loaded in under 4 seconds = **690 MB/s read throughput**
-- **Sub-nanosecond cache checks**: Cached data detection in 761 nanoseconds
+| Step | Items | First run | Second run |
+|---|---|---|---|
+| Scan MetaStock CSV files | 15,798 files | 179.5 ms | skipped |
+| Import MetaStock data | 9,149 symbols, 27,671,139 rows | 1 m 3 s | skipped |
+| Complement from dxFeed | 9,149 symbols, 1,710,842 rows | 1 m 3 s | skipped |
+| Clean-up | 130,143 rows removed | 16.740 s | skipped |
+| Persist the snapshot | 9,158 symbols, 29,251,838 rows | 16.736 s | skipped |
+| Load the snapshot | 2.69 GB | 3.746 s | 3.978 s |
+
+The row counts are consistent: 27,671,139 + 1,710,842 − 130,143 = 29,251,838.
 
 ---
 
-## Throughput Analysis
+## Derived figures
 
-### Data Collection Rates
+Each figure quoted elsewhere on this site is one of the lines above divided by its duration.
 
-| Operation | Scale | Time (Cold) | Throughput |
-|-----------|-------|-------------|------------|
-| Symbol collection | 22,348 symbols | 2.596s | **8,608 symbols/s** |
-| Market metrics | 503 symbols | 2.666s | **189 symbols/s** |
-| Option chains | 498 symbols | 25.235s | **20 symbols/s** |
-| MetaStock import | 27.6M rows | 63s | **438,000 rows/s** |
-| dxFeed complement | 1.7M rows | 63s | **27,000 rows/s** |
-| Parquet load | 2.69 GB | 3.746s | **690 MB/s** |
+| Figure | Derivation | Result |
+|---|---|---|
+| Whole run, first against second | 182 s / 7.857 s | 23x |
+| End-of-day phase, first against second | 146.7 s / 3.978 s | 37x |
+| MetaStock CSV import | 27,671,139 rows / 63 s | about 439,000 rows/s |
+| Symbol list download | 22,348 symbols / 2.596 s | 8,608 symbols/s |
+| Snapshot load, first run | 2.69 GB / 3.746 s | 718 MB/s, 7.8 million rows/s |
+| Snapshot load, second run | 2.69 GB / 3.978 s | 676 MB/s, 7.4 million rows/s |
 
-### Cache Performance
+Notes on these:
 
-| Data Type | Cold Time | Cached Time | Speedup | Cache Hit Rate |
-|-----------|-----------|-------------|---------|----------------|
-| Accounts | 1.797s | 31.364ms | 57x | 100% |
-| Symbols | 2.596s | 12.675ms | 205x | 100% |
-| Trading days | 6.274s | 31.403ms | 200x | 100% |
-| Market metrics | 2.666s | 16.294ms | 164x | 100% |
-| Option chains | 25.235s | 16.175ms | 1,560x | 100% |
-| EOD data | 146s | 3.978s | 37x | 100% |
-
-**Average cache speedup: 294x faster**
+- The import duration is printed as "1 m 3 s", so the rate is good to about two percent. The figure of 438,000 rows per second that appears elsewhere divides the rounded 27.6 million rows by the same 63 seconds.
+- The symbol list is a download from the broker API. Its rate says more about the API and the network than about local code.
+- 2.69 GB is the size the program prints for the loaded snapshot. The two load times differ by six percent between the runs, which is a first indication of the run-to-run spread.
 
 ---
 
-## Resource Utilization
+## How to read these numbers
 
-### Memory Efficiency
-
-| Phase | Peak Memory | Data Size | Efficiency |
-|-------|-------------|-----------|------------|
-| Symbol Data | 450 MB | 368,380 points | 1.2 KB/point |
-| EOD Processing | 2.4 GB | 29.2M rows | 82 bytes/row |
-| Statistical Analysis | 2.6 GB | 29.2M rows | 89 bytes/row |
-
-**Key Insight:** Polars' columnar format achieves **10x better memory efficiency** than row-based formats (Pandas equivalent would use ~20 GB)
-
-### CPU Utilization
-
-- **Parallel data collection**: 800% CPU (8 cores fully utilized)
-- **Polars LazyFrame execution**: 800% CPU (multi-threaded query execution)
-- **Background persistence**: 200% CPU (dedicated thread pool for I/O)
-- **Idle/cached operations**: <5% CPU (efficient cache lookups)
-
-### Network I/O
-
-| Operation | Requests | Data Downloaded | Avg Request Size |
-|-----------|----------|-----------------|------------------|
-| Symbol Data (507 symbols) | ~3,500 | 450 MB | 128 KB |
-| EOD dxFeed complement | ~9,149 | 180 MB | 20 KB |
-| **Total** | **~12,649** | **630 MB** | **50 KB** |
-
-**Concurrent request limit:** 100 (semaphore-based backpressure)
-
-### Disk I/O
-
-| Operation | Format | Size | Write Speed |
-|-----------|--------|------|-------------|
-| Symbol Data persistence | Parquet + CSV | 520 MB | 500 MB/s |
-| EOD snapshot | Parquet (compressed) | 2.69 GB | 160 MB/s |
-| **Total written** | Dual format | **3.2 GB** | **~200 MB/s avg** |
+1. **The second run measures the cache.** 23x is the ratio between doing the work and finding it already done. It is a statement about the caching design, not about the speed of the computation.
+2. **What the cache cannot skip sets the floor of the second run.** Session setup with the OAuth2 token (2.0 s), loading the 2.69 GB snapshot (4.0 s) and the final quotes, which are fetched in both runs (1.7 s), make up 7.7 of the 7.86 seconds.
+3. **In the first run, about 80 percent of the time is end-of-day history** (146.7 of 182 seconds). Of that, the MetaStock import is local work on CPU and disk. The dxFeed complement takes the same 63 seconds and is network work.
+4. **Core data and symbol data are bound by the network.** Their first-run times measure the broker API under a bounded number of concurrent requests as much as they measure the client.
+5. **The 16 ms steps of the second run** are reads of cached datasets from disk.
 
 ---
 
-## Comparison: TTAPI vs. Typical Python/Pandas
+## Limits of the measurement
 
-| Feature | TTAPI (Rust) | Python/Pandas | Advantage |
-|---------|--------------|---------------|-----------|
-| Symbol collection (507) | 52s | 2+ hours | **138x faster** |
-| EOD processing (29M rows) | 146s | 30+ minutes | **12x faster** |
-| Memory usage | 2.4 GB | 20+ GB | **8x more efficient** |
-| Concurrent requests | 100 | 10-20 | **5-10x more parallel** |
-| Cache invalidation | Automatic (TTL) | Manual | **Zero maintenance** |
-| Persistence format | Parquet + CSV | CSV only | **10x faster analytics** |
-| Error handling | Circuit breakers | Try/catch | **Fault-tolerant** |
-| Streaming | WebSocket (continuous) | Polling | **Real-time updates** |
-| Type safety | Compile-time | Runtime | **Zero runtime errors** |
+- **One run each.** There is no repetition and so no variance. The six percent difference between the two snapshot loads is the only hint at the spread.
+- **Live sources.** The first run depends on a broker API, on dxFeed and on the network connection of that evening. It cannot be repeated to the second.
+- **One machine.** No other hardware or operating system was measured.
+- **Wall-clock time and counts only.** The program's output does not record memory or CPU use, so this page gives no figures for them.
+- **Not a comparison.** No other tool or language was run on the same work. Estimates of how long another implementation would take are not measurements and are not given here.
+- **One build.** The figures describe version 0.1.281 as built on 2025-11-13. The workspace has changed since.
+- **Not reproducible by a reader.** The code is private and the data sources need accounts and licences. The recordings are the evidence that is public.
 
 ---
 
-## Performance Optimization Techniques
+## More
 
-### 1. Aggressive Parallelization
-- **Tokio work-stealing scheduler**: M:N threading (M tasks on N OS threads)
-- **Semaphore-based backpressure**: Prevents API rate limiting (max 100 concurrent)
-- **Independent task spawning**: Each symbol processed in parallel
-
-### 2. Intelligent Caching
-- **TTL-based invalidation**: Automatic freshness (no manual cache management)
-- **Dependency tracking**: Downstream data auto-refreshes when upstream changes
-- **Lazy staleness checking**: Only validate cache when accessed
-
-### 3. Zero-Copy Data Processing
-- **Polars columnar format**: No row-to-column conversion overhead
-- **LazyFrame query optimization**: Build query plan, optimize, execute once
-- **Memory-mapped Parquet**: Direct disk-to-memory mapping (no intermediate buffers)
-
-### 4. Background Persistence
-- **Non-blocking I/O**: Compute continues while writing to disk
-- **Dedicated thread pool**: Separate threads for I/O operations
-- **Atomic writes**: Temp file → rename (no partial reads)
-
-### 5. Circuit Breakers & Resilience
-- **Per-endpoint tracking**: TastyTrade and dxFeed tracked separately
-- **Exponential backoff with jitter**: 100ms → 400ms → 800ms (randomized)
-- **Graceful degradation**: 20% missing data? Keep processing!
+- [TTAPI one-pager](ttapi-one-pager.md)
+- [Architecture](architecture-deep-dive.md): the mechanisms behind these timings
+- [Demo recordings](demo/ttapi-demo-script.md): the two runs on video
+- [Bench-First Rust Development](posts/bench-first-rust-development.md): the practice behind this page
 
 ---
 
-## Benchmark Methodology
+## Contact
 
-### Environment
-- **Hardware**: Apple M1 Pro (8 cores, 16 GB RAM)
-- **OS**: macOS 14.x
-- **Rust**: 1.83.0 (stable)
-- **Network**: 1 Gbps fiber connection
-
-### Test Conditions
-- **Cold run**: All caches cleared (`rm -rf ~/Private/Trading/Data/ttapi_cache/`)
-- **Cached run**: Immediate re-run after cold run (TTL not expired)
-- **Symbol list**: S&P 500 (507 symbols, TT_LIST=2)
-- **EOD data**: Full historical dataset (9,158 symbols, 29.2M rows)
-
-### Reproducibility
-All benchmarks are reproducible using:
-```bash
-# Clear cache
-rm -rf ~/Private/Trading/Data/ttapi_cache/
-
-# Configure environment
-export TT_LIST=2              # S&P 500
-export TT_TOP_N=0             # No limit
-export TT_ENVIRONMENT=robbi   # Production profile
-
-# Run benchmark
-time tt
-```
+**Robert Nio**, Senior Rust Engineer
+[GitHub](https://github.com/githubrobbi) · [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
 
 ---
 
-## Conclusion
+The TTAPI source code is private. This page contains no proprietary code.
 
-Where the performance comes from:
-- **23x faster** end-to-end pipeline with intelligent caching
-- **590x faster** symbol data collection on cache hits
-- **438,000 rows/second** MetaStock import throughput
-- **8x more memory efficient** than Python/Pandas equivalents
-- **100% cache hit rate** with automatic TTL-based invalidation
-
-Built with **Rust's safety guarantees**, **Tokio's async runtime**, and **Polars' columnar processing**, TTAPI demonstrates production-grade systems programming with zero compromises on performance, safety, or maintainability.
-
+Copyright © 2025-2026 SKY, LLC. All rights reserved.

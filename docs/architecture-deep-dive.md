@@ -1,415 +1,135 @@
-# Architecture Deep Dive — TTAPI
+---
+title: "TTAPI: architecture"
+description: "How the TTAPI workspace is put together: crate layering, the path of the data, concurrency, Polars, caching, resilience and the quality gates."
+image: /assets/social/ttapi-card.png
+---
 
-**The design decisions, patterns and trade-offs in the TTAPI workspace.**
+# TTAPI: architecture
+
+**Author:** Robert Nio · **Updated:** 2026-12-04
+
+This page goes one level deeper than the [one-pager](ttapi-one-pager.md): which crate does what, how a run moves the data, and which mechanisms keep the program inside the API's limits and running when a source fails. The code is private, so the page describes it and contains no source. The statements about the code were checked against the repository on the date above. The timings are on the [method page](performance-benchmarks.md).
 
 ---
 
-## System Overview
+## What the system does
 
-TTAPI is a **high-performance financial data platform** built with Rust, designed to:
-- Collect data from multiple sources (TastyTrade API, dxFeed WebSocket, MetaStock CSV)
-- Process millions of rows with zero-copy operations (Polars LazyFrames)
-- Persist data in dual formats (Parquet for analytics, CSV for debugging)
-- Provide real-time streaming quotes via WebSocket
-- Cache intelligently with TTL-based invalidation
+TTAPI collects market data, builds datasets from it and computes options analytics on them. The data comes from three sources:
+
+1. A broker REST API: market data, symbols, accounts, option chains
+2. dxFeed over WebSocket: streaming quotes
+3. MetaStock CSV files: end-of-day history
+
+Datasets are stored as Parquet files, each with a CSV copy.
 
 ---
 
-## Architecture Diagram
+## Workspace
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         TTAPI Application                            │
-│                                                                       │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐              │
-│  │   CLI/UI     │  │   Streaming  │  │   Background │              │
-│  │  (Console    │  │   Service    │  │   Tasks      │              │
-│  │   Grid)      │  │  (WebSocket) │  │ (Persistence)│              │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘              │
-│         │                  │                  │                       │
-│         └──────────────────┼──────────────────┘                       │
-│                            │                                          │
-│  ┌─────────────────────────▼──────────────────────────────────────┐ │
-│  │              ttapi-platform (Business Logic)                    │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │ │
-│  │  │ Data         │  │ Processing   │  │ Cache        │         │ │
-│  │  │ Collection   │  │ Pipeline     │  │ Manager      │         │ │
-│  │  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘         │ │
-│  └─────────┼──────────────────┼──────────────────┼─────────────────┘ │
-│            │                  │                  │                   │
-│  ┌─────────▼──────────────────▼──────────────────▼─────────────────┐ │
-│  │              ttapi-polars (Data Processing)                      │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │ │
-│  │  │ LazyFrame    │  │ DataFrame    │  │ Parquet I/O  │         │ │
-│  │  │ Utils        │  │ Utils        │  │              │         │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘         │ │
-│  └──────────────────────────────────────────────────────────────────┘ │
-│                                                                       │
-│  ┌──────────────────────────────────────────────────────────────────┐ │
-│  │              ttapi-client (HTTP & WebSocket)                     │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │ │
-│  │  │ Dynamic      │  │ OAuth2       │  │ Circuit      │         │ │
-│  │  │ Client       │  │ Manager      │  │ Breaker      │         │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘         │ │
-│  └──────────────────────────────────────────────────────────────────┘ │
-│                                                                       │
-│  ┌──────────────────────────────────────────────────────────────────┐ │
-│  │              ttapi-core (Types & Utilities)                      │ │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │ │
-│  │  │ Error Types  │  │ Config       │  │ TTL Utils    │         │ │
-│  │  │ (TTError)    │  │ (RMS)        │  │              │         │ │
-│  │  └──────────────┘  └──────────────┘  └──────────────┘         │ │
-│  └──────────────────────────────────────────────────────────────────┘ │
-└───────────────────────────────────────────────────────────────────────┘
+The workspace has eleven crates today. The data pipeline described here runs through four library crates and the command-line binary:
 
-External APIs:
-┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-│ TastyTrade   │  │ dxFeed       │  │ MetaStock    │
-│ REST API     │  │ WebSocket    │  │ CSV Files    │
-└──────────────┘  └──────────────┘  └──────────────┘
+1. `ttapi-polars`: a thin re-export of Polars. The Polars version and its feature list are set in this one manifest and every other crate imports Polars through it, so an upgrade happens in one place.
+2. `ttapi-core`: types, the error type, configuration, time-to-live rules, cancellation.
+3. `ttapi-client`: the HTTP client with OAuth2, request limiting, retries and circuit breakers.
+4. `ttapi-platform`: data collection, processing, caching and streaming.
+5. `tt`: the command-line program with its console grid. It is the root package of the workspace.
+
+Dependencies among these five point in one direction: a crate uses crates listed before it and never one listed after it. The fifth crate named on this site, `ttapi-onboarding`, is a separate onboarding utility. It depends only on `ttapi-core` and takes no part in the pipeline.
+
+```text
+tt (binary, console grid)
+        |
+ttapi-platform   collection, processing, caching, streaming
+        |
+ttapi-client     HTTP, OAuth2, limits, retries, circuit breakers
+        |
+ttapi-core       types, errors, configuration, time to live
+        |
+ttapi-polars     Polars, one version and one feature list
 ```
 
 ---
 
-## Crate Responsibilities
+## The path of the data
 
-### ttapi-core
-**Purpose:** Core types, utilities, and configuration  
-**Dependencies:** Minimal (std, serde, chrono)  
-**Exports:**
-- `TTError` — Unified error type hierarchy
-- `Config` — Application configuration (RMS-based)
-- `TTL` — Time-to-live utilities for cache invalidation
-- `ResourceStore` — Trait for resource management
+One run of the pipeline has five phases. They are the phases of the two recorded runs on the [method page](performance-benchmarks.md).
 
-**Why separate?**
-- Reusable in other projects without pulling in HTTP client
-- Fast compilation (minimal dependencies)
-- Clear ownership of core types
+1. **Session.** The HTTP client is built and an OAuth2 token is obtained.
+2. **Core data.** Accounts, the symbol list, trading days and holidays are fetched concurrently. Calendars and the expiration series are computed from them.
+3. **Symbol data.** For every symbol of the working list the program fetches market metrics, instrument data, quotes, dividends, earnings and option chains. The six kinds run concurrently, each over all symbols.
+4. **End-of-day history.** MetaStock CSV files are scanned and imported, the result is complemented with rows from dxFeed and cleaned, and the whole is persisted as one snapshot and loaded.
+5. **Final quotes.** A current set of quotes is fetched from dxFeed.
+
+Before a step does any work it checks whether its dataset on disk is still valid. That check is described under Caching.
 
 ---
 
-### ttapi-client
-**Purpose:** HTTP client, authentication, API wrappers  
-**Dependencies:** reqwest, tokio, oauth2  
-**Exports:**
-- `DynamicClient` — HTTP client with circuit breakers
-- `OAuth2Manager` — Token management with automatic refresh
-- `ApiError` — HTTP-specific error types
-- `CircuitBreaker` — Per-endpoint fault tolerance
+## Concurrency
 
-**Why separate?**
-- Isolates network I/O from business logic
-- Easy to mock for testing (trait-based design)
-- Circuit breaker state is per-client, not global
+- I/O is asynchronous on Tokio.
+- One semaphore in the HTTP client bounds the requests in flight for the whole program, whichever step issues them. The collector therefore stays inside the API's limits instead of finding them by being rejected.
+- CPU-bound work is kept off the async worker threads. Polars queries are collected on Tokio's blocking pool, Parquet files are written there as well, and the MetaStock import parallelises over files with Rayon.
+- Long-running tasks take a cancellation token, so a shutdown request stops them at a point the code chose.
+- The quote stream over WebSocket handles reconnection itself, including the case where the server asks for it.
 
 ---
 
-### ttapi-platform
-**Purpose:** Business logic, data processing, caching  
-**Dependencies:** ttapi-core, ttapi-client, ttapi-polars  
-**Exports:**
-- `collect_symbols()` — Parallel symbol collection
-- `import_eod_data()` — Hybrid MetaStock + dxFeed import
-- `CacheManager` — TTL-based cache with background persistence
-- `StreamingService` — WebSocket quote accumulation
+## Data processing
 
-**Why separate?**
-- Business logic is independent of CLI/UI
-- Can be used as a library (e.g., in a web server)
-- Clear separation from data processing (ttapi-polars)
+- Queries are written as Polars lazy frames: the plan is built, optimised by Polars and executed once.
+- Every dataset that goes through the cache is written twice, as Parquet for the program and as CSV for reading by eye.
+- A Parquet file is written to a temporary file and renamed into place, so a crash does not leave a half-written file under the final name.
+- Persisting can run as a background task, so that computation does not wait for the disk.
 
 ---
 
-### ttapi-polars
-**Purpose:** Polars extensions, LazyFrame utilities  
-**Dependencies:** polars, ttapi-core  
-**Exports:**
-- `collect_blocking()` — Async wrapper for Polars collect
-- `save_parquet()` — Async Parquet persistence
-- `load_parquet()` — Async Parquet loading
-- `dataframe_utils` — Common DataFrame operations
+## Caching
 
-**Why separate?**
-- Polars is a heavy dependency (long compile times)
-- Changes to Polars code don't recompile HTTP client
-- Reusable Polars utilities for other projects
+- Each dataset has a time to live, set in configuration. A step whose dataset on disk is younger than that reads the file instead of calling the API.
+- A derived dataset is also rebuilt when the dataset it is computed from is newer than it. Nothing is invalidated by hand.
+- The effect is what the second recorded run shows: 7.86 s instead of 3 m 2 s. That figure measures the cache, not faster computation, and the [method page](performance-benchmarks.md) shows what the cache cannot skip.
 
 ---
 
-### ttapi-onboarding (CLI)
-**Purpose:** User-facing interface, console grid  
-**Dependencies:** All other crates  
-**Exports:**
-- `ConsoleGrid` — Rigid grid layout with in-place updates
-- `ProgressManager` — Progress tracking for long operations
-- CLI argument parsing
+## Resilience
 
-**Why separate?**
-- UI changes don't recompile business logic
-- Easy to swap CLI for web UI or API server
-- Clear entry point for the application
+- **Retries.** A failed GET request is retried up to three times with delays of 100 ms, 400 ms and 800 ms, each with jitter. Other requests follow the configured retry policy.
+- **Circuit breakers.** The HTTP client keeps one circuit breaker for each endpoint, so failures are counted for that endpoint and not for the API as a whole.
+- **HTTP/2 GOAWAY.** A request that meets a GOAWAY frame is sent again.
+- **Partial data.** A step reports for how many symbols it received data and goes on. In the recorded first run the dividends step returned data for 426 of 507 symbols and the run continued.
 
 ---
 
-## Data Flow
+## Errors, lints and logging
 
-### 1. Symbol Data Collection
-
-```
-User runs `tt`
-    │
-    ▼
-CLI parses args (TT_LIST=2 → S&P 500)
-    │
-    ▼
-Platform spawns parallel tasks (507 symbols)
-    │
-    ├─► Task 1: fetch_market_metrics(symbol_1)
-    ├─► Task 2: fetch_market_metrics(symbol_2)
-    ├─► ...
-    └─► Task 507: fetch_market_metrics(symbol_507)
-    │
-    ▼
-Client makes HTTP requests (max 100 concurrent)
-    │
-    ├─► Circuit breaker checks state (Closed/Open/Half-Open)
-    ├─► Retry with exponential backoff (3 attempts)
-    └─► Return Result<Data, ApiError>
-    │
-    ▼
-Platform collects results (graceful degradation)
-    │
-    ├─► 503 successful (0.7% missing)
-    └─► 4 failed (logged, not fatal)
-    │
-    ▼
-Polars builds DataFrame (columnar format)
-    │
-    ▼
-CacheManager persists in background (Parquet + CSV)
-    │
-    ▼
-Console grid updates (in-place progress)
-```
+- Errors are values. The error type is derived with `thiserror` and functions return `Result`.
+- Clippy's pedantic, nursery and cargo lint groups are set to deny for the whole workspace. `unwrap`, `expect`, `panic`, `todo` and `unimplemented` are denied outside tests. [Panic-Free Rust APIs](posts/panic-free-rust-apis.md) explains the rules behind that.
+- Logging uses `tracing`. The terminal shows errors only and the full trace goes to a file.
 
 ---
 
-### 2. EOD Data Processing
+## Tests and benchmarks
 
-```
-User runs `tt` (EOD grid)
-    │
-    ▼
-Platform checks TTL (is cache fresh?)
-    │
-    ├─► YES: Load from Parquet (3.978s)
-    │        └─► Return DataFrame
-    │
-    └─► NO: Run hybrid import
-         │
-         ├─► Scan MetaStock CSV files (15,798 found)
-         │
-         ├─► Import MetaStock data (27.6M rows, 63s)
-         │   └─► Parallel CSV parsing (rayon)
-         │
-         ├─► Complement with dxFeed (1.7M rows, 63s)
-         │   └─► Parallel API calls (tokio)
-         │
-         ├─► Cleanup & deduplication (130k rows removed)
-         │   └─► Polars LazyFrame operations
-         │
-         ├─► Persist snapshot (Parquet, 16.7s)
-         │   └─► Background thread pool
-         │
-         └─► Return DataFrame
-```
+- Tests run under `cargo nextest`. Besides unit tests there are integration tests of the circuit breakers, property tests with `proptest` and snapshot tests with `insta`.
+- The workspace carries Criterion and Divan benchmarks. [Bench-First Rust Development](posts/bench-first-rust-development.md) describes how I use them.
 
 ---
 
-## Concurrency Model
+## More
 
-### Tokio Work-Stealing Scheduler
-
-```
-OS Threads (N=8):
-┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐
-│Thread 1│ │Thread 2│ │Thread 3│ │Thread 4│ ...
-└───┬────┘ └───┬────┘ └───┬────┘ └───┬────┘
-    │          │          │          │
-    ▼          ▼          ▼          ▼
-┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐
-│ Queue  │ │ Queue  │ │ Queue  │ │ Queue  │
-│ [T1]   │ │ [T2]   │ │ [T3]   │ │ [T4]   │
-│ [T5]   │ │ [T6]   │ │ [T7]   │ │ [T8]   │
-│ [T9]   │ │ [T10]  │ │ [T11]  │ │ [T12]  │
-└────────┘ └────────┘ └────────┘ └────────┘
-
-Tasks (M=507):
-- Each symbol = 1 task
-- Tasks distributed across queues
-- Idle threads steal from busy threads
-- Result: 800% CPU utilization (8 cores)
-```
-
-### Semaphore-Based Backpressure
-
-```
-Semaphore (max 100 permits):
-┌────────────────────────────────────────┐
-│ Available permits: 100                 │
-└────────────────────────────────────────┘
-         │
-         ▼
-Task 1 acquires permit (99 available)
-Task 2 acquires permit (98 available)
-...
-Task 100 acquires permit (0 available)
-Task 101 WAITS (no permits available)
-         │
-         ▼
-Task 1 completes, releases permit (1 available)
-         │
-         ▼
-Task 101 acquires permit (0 available)
-```
-
-**Why 100?**
-- API rate limits: ~100 requests/second
-- Network bandwidth: ~100 concurrent connections
-- Memory: ~100 MB per task (10 GB total)
+- [TTAPI one-pager](ttapi-one-pager.md)
+- [How the numbers were measured](performance-benchmarks.md)
+- [Demo recordings](demo/ttapi-demo-script.md)
 
 ---
 
-## Caching Strategy
+## Contact
 
-### TTL-Based Invalidation
-
-```
-Cache Entry:
-┌────────────────────────────────────────┐
-│ Data Type: symbols                     │
-│ Path: /path/to/symbols.parquet         │
-│ TTL: 24 hours                          │
-│ Modified: 2025-11-13 21:41:18          │
-│ Size: 2.3 MB                           │
-└────────────────────────────────────────┘
-
-Cache Check (2025-11-14 10:00:00):
-    │
-    ▼
-Age = now - modified = 12h 18m 42s
-    │
-    ▼
-Is age < TTL? (12h < 24h)
-    │
-    ├─► YES: Load from cache (12.675ms)
-    │
-    └─► NO: Fetch fresh data (2.596s)
-         └─► Persist to cache (background)
-```
-
-### Dependency Tracking
-
-```
-Unified Calendar (TTL: 7 days)
-    │
-    ├─► Modified: 2025-11-13 21:41:22
-    │
-    ▼
-Expiration Series (depends on Unified Calendar)
-    │
-    ├─► Check: Has Unified Calendar changed?
-    │   └─► YES: Rebuild Expiration Series
-    │   └─► NO: Use cached Expiration Series
-    │
-    ▼
-Returns StdDev (depends on Expiration Series)
-    │
-    ├─► Check: Has Expiration Series changed?
-    │   └─► YES: Recompute Returns StdDev
-    │   └─► NO: Use cached Returns StdDev
-```
+**Robert Nio**, Senior Rust Engineer
+[GitHub](https://github.com/githubrobbi) · [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
 
 ---
 
-## Error Handling
+The TTAPI source code is private. This page contains no proprietary code.
 
-### Error Hierarchy
-
-```
-TTError (top-level)
-├─► ApiError (HTTP/network)
-│   ├─► Http { status, message }
-│   ├─► Auth(String)
-│   ├─► RateLimit { retry_after }
-│   └─► Timeout
-│
-├─► DataError (processing)
-│   ├─► InvalidFormat(String)
-│   ├─► MissingColumn(String)
-│   └─► ParseError(String)
-│
-├─► ConfigError (configuration)
-│   ├─► MissingEnvVar(String)
-│   └─► InvalidValue(String)
-│
-└─► IoError (file I/O)
-    └─► std::io::Error
-```
-
-### Circuit Breaker State Machine
-
-```
-┌─────────┐
-│ Closed  │ ◄─────────────────────────┐
-│ (Normal)│                            │
-└────┬────┘                            │
-     │                                 │
-     │ N failures                      │ M successes
-     ▼                                 │
-┌─────────┐                       ┌────┴────┐
-│  Open   │ ──────────────────►   │ Half-   │
-│ (Fail   │   Timeout expired     │ Open    │
-│  Fast)  │                       │ (Test)  │
-└─────────┘                       └─────────┘
-```
-
----
-
-## Performance Optimizations
-
-### 1. Lazy Evaluation (Polars)
-- Build query plan (no execution)
-- Optimize query plan (eliminate redundant operations)
-- Execute once (multi-threaded)
-
-### 2. Memory-Mapped Parquet
-- Direct disk-to-memory mapping
-- No intermediate buffers
-- Zero-copy reads
-
-### 3. Background Persistence
-- Dedicated thread pool for I/O
-- Compute continues while writing
-- Atomic writes (temp file → rename)
-
-### 4. Columnar Format
-- Better cache locality (CPU cache hits)
-- Efficient compression (similar values)
-- SIMD operations (vectorized)
-
----
-
-## Conclusion
-
-TTAPI's architecture demonstrates:
-- **Workspace structure** for compile-time optimization
-- **Async/await concurrency** for maximum throughput
-- **Zero-copy data processing** for memory efficiency
-- **TTL-based caching** for automatic freshness
-- **Circuit breakers** for fault tolerance
-- **Type-safe error handling** for production reliability
-
-Built on **Rust's safety guarantees**.
-
+Copyright © 2025-2026 SKY, LLC. All rights reserved.

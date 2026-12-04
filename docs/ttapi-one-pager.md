@@ -14,36 +14,37 @@ TTAPI is the Rust workspace that my own trading firm, SKY, LLC, runs on. It coll
 
 ## In short
 
-- It began as the replacement for a Python workflow that took about two hours over roughly 1.3 million option contracts. The multithreaded Rust and Polars engine does that work in under a second.
-- The whole data pipeline runs in 3 m 2 s from an empty cache and in 7.8 s from a warm one, on a laptop.
-- End-of-day history is imported at 438,000 rows a second (27.6 million rows).
-- Market data is collected with up to 100 requests in flight, held by a semaphore, with a circuit breaker for each endpoint.
+- It began as the replacement for a Python workflow of mine that took about two hours over roughly 1.3 million option contracts. The multithreaded Rust and Polars engine does that work in under a second. That comparison comes from my own use and was not recorded; everything under "Measured" was.
+- The whole data pipeline runs in 3 m 2 s from an empty cache and in 7.86 s from a warm one, on a laptop.
+- End-of-day history is imported at about 439,000 rows a second (27.7 million rows).
+- Market data is collected with a bounded number of requests in flight, held by a semaphore, and failures are counted for each endpoint by its own circuit breaker.
 
 ---
 
 ## Measured
 
-Numbers without a method are just marketing, so here is the method. Both runs below were made on 2025-11-13 on an Apple M1 Pro (8 cores, 16 GB RAM) and recorded on video: the first starts from an empty cache, the second follows it directly. The recordings are on the [demo page](demo/ttapi-demo-script.md).
+Numbers without a method are just marketing, so here is the method. Both runs below were made on 2025-11-13 on an Apple M1 Pro (8 cores, 16 GB RAM) and recorded on video: the first starts from an empty cache, the second follows it 55 seconds later. The program times each step itself and prints the duration; those printed durations are the measurement. The [method page](performance-benchmarks.md) lists every step and derives each figure here, and the recordings are on the [demo page](demo/ttapi-demo-script.md).
 
-| Stage | Empty cache | Warm cache | Ratio |
-|---|---|---|---|
-| Whole pipeline | 3 m 2 s | 7.8 s | 23x |
-| Symbol data (507 symbols) | 52 s | 88 ms | 590x |
-| End-of-day processing (29.2 million rows) | 2 m 26 s | 4 s | 36x |
-| Core data | 16 s | 91 ms | 176x |
+| Phase | Empty cache | Warm cache |
+|---|---|---|
+| Session setup | 1.9 s | 2.0 s |
+| Core data: accounts, symbol list, trading calendar | 6.3 s | 93 ms |
+| Symbol data for 507 symbols | 25.2 s | 85 ms |
+| End-of-day history, 29.25 million rows | 2 m 26.7 s | 4.0 s |
+| Final quotes | 1.7 s | 1.7 s |
+| **Whole run, as printed by the program** | **3 m 2 s** | **7.86 s** |
 
-The warm-cache column measures the cache, not faster computation: a stage is skipped when its inputs have not changed. The empty-cache column is the one to compare with other tools.
+The warm-cache column measures the cache, not faster computation: a step is skipped, or answered from a file on disk, when its inputs have not changed. The whole run is 23 times shorter from a warm cache, and that is a statement about the caching design. The empty-cache column is the one to compare with other tools.
 
 Throughput in the empty-cache run:
 
 | Operation | Scale | Throughput |
 |---|---|---|
-| Symbol collection | 22,348 symbols | 8,608 symbols/s |
-| End-of-day import (MetaStock CSV) | 27.6 million rows | 438,000 rows/s |
-| Parquet load | 2.69 GB | 690 MB/s |
-| Statistical analysis | 29.2 million rows | 7.3 million rows/s |
+| End-of-day import (MetaStock CSV) | 27.7 million rows in 63 s | about 439,000 rows/s |
+| Snapshot load (Parquet) | 2.69 GB in 3.7 s | 718 MB/s |
+| Symbol list download | 22,348 symbols in 2.6 s | 8,608 symbols/s |
 
-Peak memory in that run was 2.4 GB.
+The symbol list is a download from the broker API, so its rate says more about the API and the network than about local code. Each run was made once, against live data sources, on one machine; memory and CPU use were not recorded.
 
 ---
 
@@ -51,15 +52,15 @@ Peak memory in that run was 2.4 GB.
 
 ### Workspace
 
-The data pipeline shown here is five crates, each depending only on the ones below it:
+The data pipeline shown here runs through four library crates and the command-line program. A crate uses the ones listed before it and never one listed after it:
 
-1. `ttapi-core`: types, errors, configuration, time-to-live utilities
-2. `ttapi-client`: HTTP client, OAuth2, circuit breakers, API wrappers
-3. `ttapi-platform`: data processing, caching, business logic
-4. `ttapi-polars`: the Polars code, kept in one crate so the rest does not recompile with it
-5. `ttapi-onboarding`: the command-line program with its console grid
+1. `ttapi-polars`: a thin re-export of Polars, so that the Polars version and its feature list are set in one place
+2. `ttapi-core`: types, the error type, configuration, time-to-live rules, cancellation
+3. `ttapi-client`: the HTTP client with OAuth2, request limiting, retries and circuit breakers
+4. `ttapi-platform`: data collection, processing, caching and streaming
+5. `tt`: the command-line program with its console grid
 
-The workspace has grown since (eleven crates today); the layering rule is the same.
+The workspace has eleven crates today, among them `ttapi-onboarding`, a separate onboarding utility that takes no part in the pipeline. The layering rule is the same throughout.
 
 ### Concurrency (Tokio)
 
@@ -70,8 +71,7 @@ The workspace has grown since (eleven crates today); the layering rule is the sa
 ### Data processing (Polars)
 
 - Columnar data and lazy queries: the query plan is built, optimized and executed once.
-- Parquet files are memory-mapped, so loading does not copy through intermediate buffers.
-- Every dataset is written twice, as Parquet for analytics and as CSV for reading by eye, on a background pool so that computation does not wait for the disk. Writes go to a temporary file and are renamed into place, so a crash leaves no half-written file.
+- Every dataset is written twice, as Parquet for analytics and as CSV for reading by eye, in the background so that computation does not wait for the disk. Writes go to a temporary file and are renamed into place, so a crash leaves no half-written file.
 
 ### Caching
 
@@ -79,9 +79,9 @@ The workspace has grown since (eleven crates today); the layering rule is the sa
 
 ### Resilience
 
-- A circuit breaker for each endpoint, so a failing data source does not stall the others.
+- A circuit breaker for each endpoint counts that endpoint's failures separately from the others.
 - Retries with exponential backoff and jitter.
-- HTTP/2 GOAWAY is handled by refreshing the connection pool.
+- A request cut off by an HTTP/2 GOAWAY is sent again.
 - A run continues when part of the data is missing.
 
 ### Data sources
@@ -107,7 +107,8 @@ The workspace has grown since (eleven crates today); the layering rule is the sa
 - [Demo recordings](demo/ttapi-demo-script.md): the two runs measured above
 - [Panic-Free Rust APIs](posts/panic-free-rust-apis.md)
 - [Bench-First Rust Development](posts/bench-first-rust-development.md)
-- Earlier, longer write-ups from November 2025: [performance benchmarks](performance-benchmarks.md), [architecture deep dive](architecture-deep-dive.md)
+- [How the numbers were measured](performance-benchmarks.md): every step timing and each derivation
+- [Architecture](architecture-deep-dive.md): the mechanisms in more detail
 
 ---
 

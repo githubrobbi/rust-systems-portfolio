@@ -1,138 +1,61 @@
-# Rust Systems Portfolio — Robert Nio
+---
+title: "Rust systems portfolio"
+description: "Public material from Robert Nio's Rust systems work: TTAPI, a private workspace for options analytics and market data, how it is built, how its numbers were measured, and two engineering write-ups."
+image: /assets/social/ttapi-card.png
+---
 
-Public-safe material from my Rust systems work: how it is built, what was measured and how.
+# Rust systems portfolio
+
+**Author:** Robert Nio · **Updated:** 2026-12-04
+
+This site holds public material from my Rust systems work: how one system is built, what was measured on it and how. Most of it is about TTAPI. The TTAPI code is private, so the pages describe it and show no source.
 
 ---
 
-## TTAPI — High-Performance Financial Data Platform
+## TTAPI
 
-The Rust workspace my own trading firm runs on: market-data collection, dataset preparation and options analytics. The code is private; the [one-pager](ttapi-one-pager.md) is the place to start.
+TTAPI is the Rust workspace that my own trading firm, SKY, LLC, runs on. It collects market data, builds the datasets and computes the options analytics.
 
-### Key Highlights
+What was measured, in two recorded runs on 2025-11-13 on an Apple M1 Pro (8 cores, 16 GB RAM):
 
-🚀 **23x faster** end-to-end pipeline with intelligent caching
-⚡ **438,000 rows/second** data import throughput
-💾 **8x more memory efficient** than Python/Pandas equivalents
-🔄 **100 concurrent requests** with semaphore-based backpressure
-🎯 **≥90% test coverage** with zero clippy::pedantic warnings
-🛡️ **Circuit breakers & resilience** for fault-tolerant operation
+- The whole data pipeline ran in 3 m 2 s from an empty cache and in 7.86 s from a warm one.
+- The second figure measures the cache and not faster computation: a step is skipped when its inputs have not changed.
+- In the first run, 27.7 million rows of end-of-day history were imported from MetaStock CSV files in 63 seconds, about 439,000 rows a second.
+- The program times every step itself. The [method page](performance-benchmarks.md) shows those timings, derives each figure from them and lists the limits of the measurement.
 
----
+The pages:
 
-## Performance at a Glance
-
-### End-to-End Pipeline
-
-| Metric | Cold Run | Cached Run | Speedup |
-|--------|----------|------------|---------|
-| **Total Pipeline** | 3m 2s | 7.8s | **23x** |
-| **Symbol Data** | 52s | 88ms | **590x** |
-| **EOD Processing** | 2m 26s | 4s | **36x** |
-| **Core Data** | 16s | 91ms | **176x** |
-
-### Throughput Analysis
-
-| Operation | Scale | Throughput |
-|-----------|-------|------------|
-| Symbol collection | 22,348 symbols | **8,608 symbols/s** |
-| MetaStock import | 27.6M rows | **438,000 rows/s** |
-| Parquet load | 2.69 GB | **690 MB/s** |
-| Statistical analysis | 29.2M rows | **7.3M rows/s** |
+- [TTAPI one-pager](ttapi-one-pager.md): the short overview, and the place to start
+- [Architecture](architecture-deep-dive.md): crate layering, the path of the data, concurrency, caching, resilience
+- [How the numbers were measured](performance-benchmarks.md): environment, step timings, derivations, limits
+- [Demo recordings](demo/ttapi-demo-script.md): the two measured runs on video
 
 ---
 
-## Technical Excellence
+## Write-ups
 
-### 1. Workspace Architecture (Polars-Inspired)
-- **Domain-separated crates**: core, client, platform, polars, onboarding
-- **Parallel compilation**: Faster incremental builds
-- **Dependency isolation**: CLI changes don't recompile platform
-- **Testability**: Easy to mock boundaries
-
-### 2. Async/Await Concurrency
-- **Tokio work-stealing scheduler**: M:N threading (M tasks on N OS threads)
-- **Semaphore-based backpressure**: Prevents API rate limiting (max 100 concurrent)
-- **800% CPU utilization**: 8 cores fully utilized during parallel operations
-
-### 3. Zero-Copy Data Processing
-- **Polars columnar format**: 10x better memory efficiency than row-based
-- **LazyFrame query optimization**: Build query plan, optimize, execute once
-- **Memory-mapped Parquet**: Direct disk-to-memory mapping
-
-### 4. Intelligent Caching
-- **TTL-based invalidation**: Automatic freshness (no manual cache management)
-- **Dependency tracking**: Downstream data auto-refreshes when upstream changes
-- **85% cache hit rate**: 294x average speedup for cached operations
-
-### 5. Circuit Breakers & Resilience
-- **Per-endpoint tracking**: TastyTrade and dxFeed tracked separately
-- **Exponential backoff with jitter**: 100ms → 400ms → 800ms (randomized)
-- **Graceful degradation**: 20% missing data? Keep processing!
+- [Panic-Free Rust APIs](posts/panic-free-rust-apis.md): lints that deny `unwrap`, `expect` and `panic`, typed errors, partial failures, shutdown
+- [Bench-First Rust Development](posts/bench-first-rust-development.md): harness first, a baseline, one change at a time, and a number that states its method
 
 ---
 
-## Code Quality Standards
+## Projects
 
-### Rust Excellence Playbook 2025
-
-✅ **≥90% test coverage** (llvm-cov)
-✅ **Zero clippy::pedantic warnings**
-✅ **File headers** (copyright, license, description)
-✅ **Panic-free public APIs** (all errors are `Result<T, E>`)
-✅ **Benchmark suites** (criterion/divan)
-✅ **Structured logging** (tracing with request IDs)
-
----
-
-## Documentation
-
-### Core Technical Documentation
-
-📊 [**Performance Benchmarks**](performance-benchmarks.md) — Detailed metrics, throughput analysis, and real-world performance data
-🏗️ [**Rust Excellence**](rust-excellence.md) — Architecture deep-dive with code examples and design patterns
-🔍 [**Architecture Deep Dive**](architecture-deep-dive.md) — System diagrams, data flow, and concurrency model
-⚖️ [**Why Rust?**](why-rust.md) — Technology comparison (Rust vs. Python/C++/Go) with performance data
-
-### Quick References
-
-🎯 [**Architecture One-Pager**](ttapi-one-pager.md) — Quick technical overview
-🎥 [**Demo Videos**](demo/ttapi-demo-script.md) — Watch cold run vs. cached run (23x speedup)
-
-### Engineering Write-Ups
-
-📝 [**Panic-Free Rust APIs**](posts/panic-free-rust-apis.md) — Production-grade error handling
-📝 [**Bench-First Rust Development**](posts/bench-first-rust-development.md) — Performance as a feature
-
----
-
-## Real-World Performance
-
-### Symbol Data Collection (507 Symbols, S&P 500)
-
-**Cold Run:** 368,380 data points in 52 seconds
-**Cached Run:** 368,380 data points in 88 milliseconds
-**Speedup:** 590x faster
-
-### EOD Data Processing (9,158 Symbols, 29M Rows)
-
-**Cold Run:** 29.2M rows (2.69 GB) in 2m 26s
-**Cached Run:** 2.69 GB loaded in 3.978s
-**Speedup:** 36x faster
+1. **docenta**: private retrieval engine for AI agents. [docenta.ai](https://docenta.ai)
+2. **UFFS**: open-source NTFS search engine. [uffs.io](https://uffs.io), [repository](https://github.com/skyllc-ai/UltraFastFileSearch)
+3. **TTAPI**: the subject of this site. [One-pager](ttapi-one-pager.md)
+4. **md2html**: open-source Markdown-to-HTML renderer. [Repository](https://github.com/githubrobbi/md2html)
+5. **rust-forge-template**: the quality gates of these projects as a reusable project template. [Repository](https://github.com/skyllc-ai/rust-forge-template)
 
 ---
 
 ## Contact
 
-**Robert Nio**
-Senior Rust Engineer
-[GitHub](https://github.com/githubrobbi) | [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
+**Robert Nio**, Senior Rust Engineer
+[GitHub](https://github.com/githubrobbi) · [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
 
 ---
 
-## License
+The TTAPI source code is private. This site contains no proprietary code.
 
-Documentation and demo materials are public. TTAPI source code is private.
-
-**Copyright © 2025 SKY, LLC. All rights reserved.**
-
-> No proprietary code is included. Performance data is from real production runs.
+Copyright © 2025-2026 SKY, LLC. All rights reserved.

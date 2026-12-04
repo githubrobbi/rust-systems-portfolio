@@ -1,36 +1,43 @@
-# Panic-Free Rust APIs in Production
+---
+title: "Panic-Free Rust APIs"
+description: "Keeping panics out of a Rust service: Clippy lints that deny unwrap, expect and panic, typed errors with thiserror, partial failures, shutdown, property tests, and what the lints do not catch."
+---
 
-**How TTAPI achieves zero panics in production with type-safe error handling**
+# Panic-Free Rust APIs
+
+**Author:** Robert Nio · **Updated:** 2026-12-04
+
+A panic ends whatever was in flight. On the main thread the process exits. In a spawned Tokio task the task ends, and nobody notices unless someone reads the join handle. For a data pipeline that means a run which stops at symbol 312 of 507 because one response lacked a field.
+
+This write-up describes the rules I use to keep panics out of library and service code. They are the rules TTAPI is built under. The examples are written for this page; they are not TTAPI code.
 
 ---
 
-## The Problem
+## Where panics come from
 
-In production systems, **panics are outages**. A single `unwrap()` on a `None` value can crash your entire service, losing in-flight data and breaking SLAs.
+There are two groups.
 
-**Common panic sources:**
-- `unwrap()` / `expect()` on `Option<T>` or `Result<T, E>`
-- Array/vector indexing out of bounds
-- Integer overflow in release mode
-- `todo!()` / `unimplemented!()` in production code
-- Division by zero
+The first group is written on purpose:
 
-**The cost:**
-- Lost data (in-flight transactions)
-- Service downtime (restart required)
-- Cascading failures (dependent services fail)
-- Poor user experience (abrupt termination)
+- `unwrap()` and `expect()` on an `Option` or a `Result`
+- `panic!`, `todo!`, `unimplemented!`, `unreachable!`
+
+The second group is implicit in ordinary-looking code:
+
+- indexing and slicing out of bounds (`v[i]`, `&s[a..b]`)
+- integer division by zero
+- integer overflow, which panics in debug builds and wraps silently in release builds unless `overflow-checks` is on
+- a conflicting borrow of a `RefCell`
+- any of the above inside a dependency
+
+The first group can be forbidden by a lint. The second needs API choices (`get` instead of indexing, `checked_*` arithmetic) and tests.
 
 ---
 
-## The Solution: Explicit Error Handling
+## Rule 1: deny the explicit panics in the lint configuration
 
-TTAPI uses **type-safe error handling** throughout the codebase:
-
-### 1. Workspace-Level Panic Denial
-
-**Cargo.toml (workspace level):**
 ```toml
+# Cargo.toml of the workspace
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
@@ -39,382 +46,339 @@ todo = "deny"
 unimplemented = "deny"
 ```
 
-**Result:** Compiler errors on any panic-inducing code in CI/CD pipeline.
+```toml
+# Cargo.toml of each member crate
+[lints]
+workspace = true
+```
+
+```toml
+# clippy.toml
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+```
+
+With this in place `cargo clippy` fails on an `unwrap()` in production code, and tests may still use it. The rule is only as strong as the gate: Clippy has to run on every change, with warnings as errors.
+
+TTAPI sets these five lints to deny for the whole workspace, next to Clippy's pedantic, nursery and cargo groups.
+
+Two more lints from Clippy's restriction group cover part of the implicit sources: `indexing_slicing` and `arithmetic_side_effects`. They are noisy in numeric code, so decide for each crate whether they pay for themselves.
 
 ---
 
-## Error Hierarchy with `thiserror`
+## Rule 2: errors are types
 
-### Typed Error Enum
+When `unwrap()` is gone, every failure needs somewhere to go. I give each layer its own error enum and let `thiserror` write the boilerplate.
 
 ```rust
 use thiserror::Error;
 
-#[derive(Error, Debug)]
-pub enum TTError {
-    #[error("API error: {0}")]
+/// What can go wrong when talking to the API.
+#[derive(Debug, Error)]
+pub enum ApiError {
+    #[error("request failed")]
+    Transport(#[from] reqwest::Error),
+
+    #[error("HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+}
+
+/// What can go wrong with the data once it has arrived.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DataError {
+    #[error("field `{0}` is missing")]
+    MissingField(&'static str),
+
+    #[error("none of the {requested} requested symbols returned data")]
+    NoData { requested: usize },
+}
+
+/// The error type of the crate's public API.
+#[derive(Debug, Error)]
+pub enum PipelineError {
+    #[error(transparent)]
     Api(#[from] ApiError),
 
-    #[error("Data processing error: {0}")]
+    #[error(transparent)]
     Data(#[from] DataError),
 
-    #[error("Configuration error: {0}")]
-    Config(#[from] ConfigError),
-
-    #[error("I/O error: {0}")]
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 }
-
-#[derive(Error, Debug)]
-pub enum ApiError {
-    #[error("HTTP {status}: {message}")]
-    Http { status: u16, message: String },
-
-    #[error("Authentication failed: {0}")]
-    Auth(String),
-
-    #[error("Rate limit exceeded, retry after {retry_after}s")]
-    RateLimit { retry_after: u64 },
-
-    #[error("Request timeout after {0}s")]
-    Timeout(u64),
-}
-
-#[derive(Error, Debug)]
-pub enum DataError {
-    #[error("Invalid data format: {0}")]
-    InvalidFormat(String),
-
-    #[error("Missing required column: {0}")]
-    MissingColumn(String),
-
-    #[error("Parse error: {0}")]
-    Parse(String),
-}
 ```
 
-**Benefits:**
-- ✅ Explicit error types (no hidden exceptions)
-- ✅ Automatic `From` conversions (via `#[from]`)
-- ✅ Rich error context (status codes, retry timing)
-- ✅ Pattern matching for error handling
+Three details matter here:
+
+- `#[from]` generates the `From` implementation, so `?` converts on the way up.
+- The outer enum uses `#[error(transparent)]`. Its message is the inner message, and the inner error is not printed a second time when a reporter walks the source chain.
+- A variant carries what the caller needs in order to decide: a status code, the name of the missing field, the number of symbols requested.
 
 ---
 
-## Real-World Examples from TTAPI
+## Rule 3: a fallible function says so in its signature
 
-### Example 1: API Client (No Panics)
+The version that panics:
 
-**❌ Panic-prone code:**
 ```rust
-fn fetch_quote(symbol: &str) -> Quote {
-    let response = client.get(&format!("/quotes/{}", symbol))
-        .send()
-        .unwrap();  // ❌ Panics on network error
-
-    let quote = response.json::<Quote>()
-        .unwrap();  // ❌ Panics on invalid JSON
-
-    quote
-}
-```
-
-**✅ Panic-free code:**
-```rust
-async fn fetch_quote(symbol: &str) -> Result<Quote, ApiError> {
+async fn fetch_quote(client: &reqwest::Client, base_url: &str, symbol: &str) -> Quote {
     let response = client
-        .get(&format!("/quotes/{}", symbol))
+        .get(format!("{base_url}/quotes/{symbol}"))
         .send()
         .await
-        .map_err(|e| ApiError::Http {
-            status: e.status().map(|s| s.as_u16()).unwrap_or(0),
-            message: e.to_string(),
-        })?;
+        .unwrap(); // panics on any network error
 
-    if !response.status().is_success() {
-        return Err(ApiError::Http {
-            status: response.status().as_u16(),
-            message: response.text().await.unwrap_or_default(),
-        });
-    }
-
-    let quote = response.json::<Quote>()
-        .await
-        .map_err(|e| ApiError::Parse(e.to_string()))?;
-
-    Ok(quote)
+    response.json::<Quote>().await.unwrap() // panics on unexpected JSON
 }
 ```
 
-**Key improvements:**
-- All errors are `Result<T, E>` (explicit)
-- Network errors → `ApiError::Http`
-- Parse errors → `ApiError::Parse`
-- Caller must handle errors (compiler enforces)
+The version that returns its failures:
+
+```rust
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub struct Quote {
+    pub symbol: String,
+    pub price: Option<f64>,
+    pub volume: Option<u64>,
+}
+
+pub async fn fetch_quote(
+    client: &reqwest::Client,
+    base_url: &str,
+    symbol: &str,
+) -> Result<Quote, ApiError> {
+    let response = client
+        .get(format!("{base_url}/quotes/{symbol}"))
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        // The body is only context for the message. If it cannot be read,
+        // an empty string is a correct fallback.
+        let body = response.text().await.unwrap_or_default();
+        return Err(ApiError::Status { status: status.as_u16(), body });
+    }
+
+    Ok(response.json::<Quote>().await?)
+}
+```
+
+`unwrap_or_default()` is not `unwrap()`: it cannot panic, and the lint does not flag it. It is still a decision and deserves the comment, because a default that hides a failure is a bug of its own.
 
 ---
 
-### Example 2: Data Processing (Graceful Degradation)
+## Rule 4: one failure does not end the batch
 
-**❌ Panic-prone code:**
+A loop that uses `?` on every item stops at the first failure. For a batch of 507 symbols that is rarely what is wanted. The alternative is to collect both outcomes and let the caller decide.
+
 ```rust
-fn process_symbols(symbols: Vec<String>) -> DataFrame {
-    let mut data = Vec::new();
-
-    for symbol in symbols {
-        let quote = fetch_quote(&symbol).unwrap();  // ❌ Panics if any symbol fails
-        data.push(quote);
-    }
-
-    DataFrame::new(data).unwrap()  // ❌ Panics on invalid data
+pub struct Batch {
+    pub quotes: Vec<Quote>,
+    pub failed: Vec<String>,
 }
-```
 
-**✅ Panic-free code with graceful degradation:**
-```rust
-async fn process_symbols(symbols: Vec<String>) -> Result<DataFrame, DataError> {
-    let mut successful = Vec::new();
+pub async fn fetch_all(
+    client: &reqwest::Client,
+    base_url: &str,
+    symbols: &[String],
+) -> Result<Batch, DataError> {
+    let mut quotes = Vec::with_capacity(symbols.len());
     let mut failed = Vec::new();
 
     for symbol in symbols {
-        match fetch_quote(&symbol).await {
-            Ok(quote) => successful.push(quote),
-            Err(e) => {
-                tracing::warn!("Failed to fetch {}: {}", symbol, e);
-                failed.push(symbol);
+        match fetch_quote(client, base_url, symbol).await {
+            Ok(quote) => quotes.push(quote),
+            Err(error) => {
+                tracing::warn!(%symbol, %error, "quote not fetched");
+                failed.push(symbol.clone());
             }
         }
     }
 
-    // Log summary
-    tracing::info!(
-        "Processed {} symbols: {} successful, {} failed ({:.1}% success)",
-        symbols.len(),
-        successful.len(),
-        failed.len(),
-        (successful.len() as f64 / symbols.len() as f64) * 100.0
-    );
-
-    // Continue with partial data (graceful degradation)
-    if successful.is_empty() {
-        return Err(DataError::NoData);
+    if quotes.is_empty() {
+        return Err(DataError::NoData { requested: symbols.len() });
     }
-
-    DataFrame::new(successful)
-        .map_err(|e| DataError::InvalidFormat(e.to_string()))
+    Ok(Batch { quotes, failed })
 }
 ```
 
-**Key improvements:**
-- Partial failures don't crash the pipeline
-- Detailed logging (which symbols failed)
-- Success rate tracking (e.g., "503 of 507 (99.2%)")
-- Only fails if **all** symbols fail (not just one)
+The failed symbols are returned and not only logged. A caller that needs every symbol can treat a non-empty `failed` as an error, and a caller that tolerates gaps can report them. In TTAPI each symbol-data step prints for how many symbols it received data. In the recorded run on the [method page](../performance-benchmarks.md) the dividends step returned data for 426 of 507 symbols and the run went on.
 
 ---
 
-### Example 3: Option Handling (No `unwrap()`)
+## Rule 5: a missing value is an error or a decision
 
-**❌ Panic-prone code:**
+An `Option` in a deserialised struct is honest about the input. Code further down should not have to deal with it again. I convert once, at the boundary, into a type that has no `Option` left.
+
 ```rust
-fn get_price(quote: &Quote) -> f64 {
-    quote.price.unwrap()  // ❌ Panics if price is None
+pub struct PricedQuote {
+    pub symbol: String,
+    pub price: f64,
+    pub volume: u64,
+}
+
+impl TryFrom<Quote> for PricedQuote {
+    type Error = DataError;
+
+    fn try_from(quote: Quote) -> Result<Self, Self::Error> {
+        Ok(Self {
+            price: quote.price.ok_or(DataError::MissingField("price"))?,
+            volume: quote.volume.ok_or(DataError::MissingField("volume"))?,
+            symbol: quote.symbol,
+        })
+    }
 }
 ```
 
-**✅ Panic-free code:**
-```rust
-fn get_price(quote: &Quote) -> Result<f64, DataError> {
-    quote.price
-        .ok_or_else(|| DataError::MissingField("price".to_string()))
-}
-
-// Or with a default value:
-fn get_price_or_default(quote: &Quote) -> f64 {
-    quote.price.unwrap_or(0.0)
-}
-
-// Or with early return:
-fn process_quote(quote: &Quote) -> Result<Analysis, DataError> {
-    let price = quote.price
-        .ok_or_else(|| DataError::MissingField("price".to_string()))?;
-
-    let volume = quote.volume
-        .ok_or_else(|| DataError::MissingField("volume".to_string()))?;
-
-    Ok(Analysis { price, volume })
-}
-```
-
-**Key improvements:**
-- Explicit error for missing fields
-- Caller decides how to handle (fail vs. default)
-- `?` operator makes error propagation clean
+A default is the other legitimate answer, but only when the default is a valid value in the domain. A missing volume might be zero. A missing price is not zero, and `quote.price.unwrap_or(0.0)` would turn a gap in the data into a wrong number that no later check can find.
 
 ---
 
-## Concurrency & Graceful Shutdown
+## Rule 6: a task ends on request, and its result is read
 
-### Structured Concurrency with Tokio
+A panic inside `tokio::spawn` does not take the process down. Tokio catches it at the task boundary and hands it to the join handle as an error. If nobody awaits the handle, the task is gone and the program keeps running without it. So a background task needs two things: a way to be told to stop, and somebody who reads how it ended.
 
-**❌ Panic-prone code:**
 ```rust
-#[tokio::main]
-async fn main() {
-    tokio::spawn(async {
-        loop {
-            process_data().await.unwrap();  // ❌ Panics crash the task
-        }
-    });
+use std::time::Duration;
 
-    // No way to stop gracefully
-    tokio::time::sleep(Duration::from_secs(3600)).await;
-}
-```
-
-**✅ Panic-free code with graceful shutdown:**
-```rust
 use tokio_util::sync::CancellationToken;
 
-#[tokio::main]
-async fn main() -> Result<(), TTError> {
-    let cancel_token = CancellationToken::new();
+async fn refresh() -> Result<(), PipelineError> {
+    // fetch, transform, store
+    Ok(())
+}
 
-    // Spawn background task
-    let task_handle = tokio::spawn({
-        let cancel = cancel_token.clone();
-        async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        tracing::info!("Shutdown signal received");
-                        break;
-                    }
-                    result = process_data() => {
-                        if let Err(e) = result {
-                            tracing::error!("Processing error: {}", e);
-                            // Continue processing (don't crash)
-                        }
-                    }
+async fn run_worker(cancel: CancellationToken) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            _tick = ticks.tick() => {
+                if let Err(error) = refresh().await {
+                    tracing::error!(%error, "refresh failed, trying again at the next tick");
                 }
             }
         }
-    });
+    }
+}
 
-    // Wait for Ctrl+C
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cancel = CancellationToken::new();
+    let worker = tokio::spawn(run_worker(cancel.clone()));
+
     tokio::signal::ctrl_c().await?;
-    tracing::info!("Shutting down gracefully...");
+    cancel.cancel();
 
-    // Cancel all tasks
-    cancel_token.cancel();
-
-    // Wait for tasks to finish
-    task_handle.await?;
-
-    tracing::info!("Shutdown complete");
+    // An error here is a JoinError: the worker panicked or was aborted.
+    worker.await?;
     Ok(())
 }
 ```
 
-**Key improvements:**
-- Graceful shutdown (no abrupt termination)
-- Errors logged, not panicked
-- Deterministic cleanup (no resource leaks)
-- Testable (can trigger shutdown in tests)
+`refresh()` is awaited inside the branch and not raced against the token. A refresh that has started therefore runs to its end, and cancellation takes effect between two refreshes. That is a choice: it keeps a half-finished write from being dropped, at the price of a slower shutdown.
 
 ---
 
-## Testing & Validation
+## Rule 7: test that the function returns for every input
 
-### Property Testing with `proptest`
+A property test feeds a function inputs nobody thought of. A panic anywhere in the call fails the test, and `proptest` shrinks the input to a small one that still fails.
 
 ```rust
-use proptest::prelude::*;
+use thiserror::Error;
 
-proptest! {
-    #[test]
-    fn parse_symbol_never_panics(s in "\\PC*") {
-        // This should never panic, even with invalid input
-        let _ = parse_symbol(&s);
+#[derive(Debug, PartialEq, Eq)]
+pub struct Symbol(String);
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SymbolError {
+    #[error("symbol is empty")]
+    Empty,
+
+    #[error("character {0:?} is not allowed in a symbol")]
+    InvalidChar(char),
+}
+
+pub fn parse_symbol(input: &str) -> Result<Symbol, SymbolError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(SymbolError::Empty);
     }
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '-');
+    if let Some(bad) = trimmed.chars().find(|c| !allowed(*c)) {
+        return Err(SymbolError::InvalidChar(bad));
+    }
+    Ok(Symbol(trimmed.to_ascii_uppercase()))
+}
 
-    #[test]
-    fn calculate_volatility_never_panics(
-        prices in prop::collection::vec(any::<f64>(), 0..1000)
-    ) {
-        // Should handle empty vec, NaN, infinity, etc.
-        let result = calculate_volatility(&prices);
-        assert!(result.is_ok() || result.is_err());  // Never panics
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        // Any string at all: the parser has to return, and whatever it
+        // accepts has to be in normal form.
+        #[test]
+        fn parse_symbol_returns_for_every_input(input in any::<String>()) {
+            if let Ok(Symbol(text)) = parse_symbol(&input) {
+                prop_assert!(!text.is_empty());
+                prop_assert!(text
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '.' | '/' | '-')));
+            }
+        }
     }
 }
 ```
 
----
-
-## When Are Panics Acceptable?
-
-### 1. Tests (Explicit Failures)
-```rust
-#[test]
-fn test_invalid_config() {
-    let config = Config::from_str("invalid");
-    assert!(config.is_err());  // ✅ OK to panic in tests
-}
-```
-
-### 2. Debug Assertions (Development Only)
-```rust
-debug_assert!(index < vec.len(), "Index out of bounds");
-```
-
-### 3. Unrecoverable Corruption (Documented)
-```rust
-/// # Panics
-/// Panics if the internal state is corrupted (should never happen).
-pub fn get_cached_value(&self) -> &Value {
-    self.cache.get(&self.key)
-        .expect("FATAL: cache corruption detected")
-}
-```
+The test asserts something about the accepted values. An assertion that the result is either `Ok` or `Err` would be true by construction and would only prove that the function returned.
 
 ---
 
-## Results in TTAPI
+## What the lints do not catch
 
-**Panic-free production:**
-- ✅ Zero panics in 3+ months of production use
-- ✅ Graceful degradation (20% missing data? Keep processing!)
-- ✅ Detailed error logging (know exactly what failed)
-- ✅ Automatic retries (transient errors don't fail the pipeline)
+"Panic-free" is a discipline and not a proof.
 
-**Performance impact:**
-- ❌ None! `Result<T, E>` is zero-cost abstraction
-- ✅ Better performance (no stack unwinding on errors)
-- ✅ Faster debugging (errors have context)
+- The five lints find explicit panics in my own code. They say nothing about indexing, arithmetic, `RefCell`, or what a dependency does.
+- Tests are allowed to panic, because an assertion is a panic by design.
+- `debug_assert!` is a good place for an internal invariant: it is checked in debug builds and in tests, and it costs nothing in a release build.
+- When an invariant can be violated by input from outside, it is not an invariant. It gets an error variant.
+- Out of memory and stack overflow abort the process whatever the code says.
 
 ---
 
 ## Summary
 
-**Panic-free Rust in production requires:**
-
-1. **Workspace-level denial** of `unwrap/expect/panic/todo`
-2. **Typed error hierarchies** with `thiserror`
-3. **Explicit error handling** with `Result<T, E>` and `?`
-4. **Graceful degradation** (partial failures don't crash)
-5. **Structured concurrency** with cancellation tokens
-6. **Property testing** to catch edge cases
-
-**The result:** Production-grade reliability with zero runtime panics.
+1. Deny `unwrap`, `expect`, `panic`, `todo` and `unimplemented` in the workspace lints, and run Clippy as a gate.
+2. Give each layer an error enum and derive it with `thiserror`.
+3. Put the failure into the signature and convert with `?`.
+4. In a batch, collect failures and return them.
+5. Resolve `Option` once, at the boundary, into an error or a default that is valid in the domain.
+6. Give every background task a cancellation token, and read its join handle.
+7. Property-test parsers and numeric code against arbitrary input.
 
 ---
 
-## Additional Resources
+## More
 
-- [Rust Excellence](../rust-excellence.md) — Architecture deep-dive with more error handling examples
-- [Performance Benchmarks](../performance-benchmarks.md) — See how error handling doesn't impact performance
-- [Architecture Deep Dive](../architecture-deep-dive.md) — Error hierarchy and circuit breaker patterns
+- [TTAPI architecture](../architecture-deep-dive.md): where these rules sit in a real workspace
+- [Bench-First Rust Development](bench-first-rust-development.md)
+- [TTAPI one-pager](../ttapi-one-pager.md)
 
 ---
 
-**Copyright © 2025 SKY, LLC. All rights reserved.**
+## Contact
+
+**Robert Nio**, Senior Rust Engineer
+[GitHub](https://github.com/githubrobbi) · [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
+
+---
+
+The examples on this page were written for it. The TTAPI source code is private and none of it appears here.
+
+Copyright © 2025-2026 SKY, LLC. All rights reserved.

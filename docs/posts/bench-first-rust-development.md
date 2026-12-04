@@ -1,445 +1,300 @@
-# Bench-First Rust Development: Make Performance a Feature
+---
+title: "Bench-First Rust Development"
+description: "Measure before optimizing: a benchmark harness first, a baseline, one change at a time, and a number that is published with its method. The recorded TTAPI runs are the worked example."
+---
 
-**How TTAPI achieves 23x speedup through systematic benchmarking and optimization**
+# Bench-First Rust Development
+
+**Author:** Robert Nio · **Updated:** 2026-12-04
+
+The rule is short: no optimization without a measurement before and after it, and no published number without its method next to it. This write-up describes how I apply that rule in Rust, and uses the recorded runs of TTAPI as the worked example. The code examples are written for this page; they are not TTAPI code.
 
 ---
 
-## The Philosophy
+## Two kinds of measurement
 
-**"If you don’t measure it, you don’t own it."**
+They answer different questions and need different tools.
 
-Performance isn't an afterthought—it's a **feature** that requires:
-- Continuous measurement (benchmarks in CI/CD)
-- Regression prevention (performance gates)
-- Data-driven optimization (flamegraphs, profiling)
-- Clear communication (throughput, latency, memory)
+- **A microbenchmark** times one function on a fixed input, many times, and reports a distribution. It suits code that is deterministic and bound by the CPU: parsing, a transformation, a statistic. Criterion and Divan are the tools.
+- **An end-to-end run** times the whole program on real input. It suits work that is bound by the network, the disk or a third-party API, where one iteration takes seconds or minutes and cannot be repeated a hundred times. The tool is the program itself: each stage records how long it took.
+
+Using a microbenchmark harness on a function that calls a live API measures the API. Using a stopwatch on a function that takes 200 nanoseconds measures the stopwatch.
 
 ---
 
-## The TTAPI Approach
+## 1. The harness comes first
 
-### 1. Benchmark Harness First
+The benchmark exists before the function is worth optimizing, so that the first version already has a number.
 
-**Before writing production code, set up benchmarking infrastructure:**
+```toml
+# Cargo.toml
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "parse_closes"
+harness = false
+```
 
 ```rust
-// benches/symbol_collection.rs
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use ttapi_platform::collect_symbols;
+// benches/parse_closes.rs
+use std::hint::black_box;
 
-fn bench_symbol_collection(c: &mut Criterion) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use quotes::parse_closes; // the library function under test: fn(&str) -> Vec<f64>
 
-    c.bench_function("collect_symbols_sp500", |b| {
-        b.to_async(&rt).iter(|| async {
-            let symbols = collect_symbols(black_box("sp500")).await.unwrap();
-            black_box(symbols)
-        });
-    });
+/// `rows` lines of the form `date,volume,close`.
+fn sample_csv(rows: u64) -> String {
+    (0..rows)
+        .map(|day| format!("2025-01-02,{day},{}.25\n", 100 + day % 50))
+        .collect()
 }
 
-criterion_group!(benches, bench_symbol_collection);
+fn bench_parse_closes(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_closes");
+    for rows in [1_000_u64, 100_000] {
+        let csv = sample_csv(rows);
+        group.throughput(Throughput::Elements(rows));
+        group.bench_with_input(BenchmarkId::from_parameter(rows), &csv, |b, csv| {
+            b.iter(|| parse_closes(black_box(csv)));
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_parse_closes);
 criterion_main!(benches);
 ```
 
-**Run benchmarks:**
 ```bash
-cargo bench --bench symbol_collection
+cargo bench --bench parse_closes
 ```
 
-**Output:**
-```
-collect_symbols_sp500  time:   [52.234 s 52.456 s 52.678 s]
-                       thrpt:  [9.63 symbols/s 9.67 symbols/s 9.71 symbols/s]
-```
+Three things make this benchmark usable later:
+
+- The input is generated, so the benchmark needs no file that can go missing or change.
+- It runs at two sizes. A function that is fine at 1,000 rows and slow at 100,000 shows it here.
+- `Throughput::Elements` makes Criterion report rows per second next to the time, which is the figure a reader can compare.
+
+Divan does the same job with less ceremony and a shorter run. I use Criterion where I want its statistics and its comparison against a saved baseline.
 
 ---
 
-### 2. Real-World Performance Data
+## 2. A baseline, then one change at a time
 
-**TTAPI benchmarks from production runs:**
+The first version is the simplest one that is correct. It is measured and kept. Each change after that is measured against it, alone. Two changes in one step leave the question open which of them did the work.
 
-| Operation | Cold Run | Cached Run | Speedup |
-|-----------|----------|------------|---------|
-| **Total Pipeline** | 3m 2s | 7.8s | **23x** |
-| **Symbol Collection** | 52s | 88ms | **590x** |
-| **EOD Processing** | 2m 26s | 4s | **36x** |
-| **Core Data** | 16s | 91ms | **176x** |
+The usual order for a collector that makes one request per symbol looks like this.
 
-**Throughput benchmarks:**
-- **Symbol collection**: 8,608 symbols/second
-- **MetaStock import**: 438,000 rows/second
-- **Parquet load**: 690 MB/second
-- **Statistical analysis**: 7.3M rows/second
+**Baseline: one request after the other.**
 
----
-
-### 3. Optimization Process
-
-#### Step 1: Measure Baseline
-
-**Initial implementation (naive):**
 ```rust
-async fn collect_symbols_sequential(symbols: Vec<String>) -> Result<Vec<Quote>> {
-    let mut quotes = Vec::new();
+use thiserror::Error;
 
+#[derive(Debug, serde::Deserialize)]
+pub struct Quote {
+    pub symbol: String,
+    pub price: f64,
+}
+
+#[derive(Debug, Error)]
+pub enum FetchError {
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+
+    #[error("the request limiter was closed")]
+    LimiterClosed(#[from] tokio::sync::AcquireError),
+}
+
+async fn fetch_quote(
+    client: &reqwest::Client,
+    base_url: &str,
+    symbol: &str,
+) -> Result<Quote, FetchError> {
+    let response = client
+        .get(format!("{base_url}/quotes/{symbol}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(response.json().await?)
+}
+
+pub async fn fetch_sequential(
+    client: &reqwest::Client,
+    base_url: &str,
+    symbols: &[String],
+) -> Vec<Result<Quote, FetchError>> {
+    let mut results = Vec::with_capacity(symbols.len());
     for symbol in symbols {
-        let quote = fetch_quote(&symbol).await?;
-        quotes.push(quote);
+        results.push(fetch_quote(client, base_url, symbol).await);
     }
-
-    Ok(quotes)
+    results
 }
 ```
 
-**Benchmark:**
-```
-collect_symbols_sequential  time:   [2535 s 2540 s 2545 s]
-                            thrpt:  [0.20 symbols/s]
-```
+**Change 1: bounded concurrency.**
 
-**Analysis:** 507 symbols × 5s each = 2,535s (42 minutes) — **too slow!**
-
----
-
-#### Step 2: Parallelize with Tokio
-
-**Optimized implementation:**
 ```rust
-async fn collect_symbols_parallel(symbols: Vec<String>) -> Result<Vec<Quote>> {
-    let semaphore = Arc::new(Semaphore::new(100));  // Max 100 concurrent
+use futures::future::join_all;
+use tokio::sync::Semaphore;
 
-    let tasks: Vec<_> = symbols.iter().map(|symbol| {
-        let sem = semaphore.clone();
-        let symbol = symbol.clone();
-
-        tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
-            fetch_quote(&symbol).await
-        })
-    }).collect();
-
-    let results = futures::future::join_all(tasks).await;
-
-    // Collect successful results
-    results.into_iter()
-        .filter_map(|r| r.ok().and_then(|q| q.ok()))
-        .collect()
-}
-```
-
-**Benchmark:**
-```
-collect_symbols_parallel  time:   [52.234 s 52.456 s 52.678 s]
-                          thrpt:  [9.67 symbols/s]
-```
-
-**Improvement:** 2,535s → 52s = **48x faster!**
-
----
-
-#### Step 3: Add Caching
-
-**With TTL-based caching:**
-```rust
-async fn collect_symbols_cached(symbols: Vec<String>) -> Result<Vec<Quote>> {
-    // Check cache first
-    if let Some(cached) = CacheManager::load("symbols").await? {
-        if !cached.is_expired() {
-            return Ok(cached.data);
-        }
-    }
-
-    // Collect fresh data
-    let quotes = collect_symbols_parallel(symbols).await?;
-
-    // Persist in background
-    CacheManager::persist_in_background("symbols", &quotes, Duration::from_secs(86400));
-
-    Ok(quotes)
-}
-```
-
-**Benchmark:**
-```
-collect_symbols_cached  time:   [88.234 ms 88.456 ms 88.678 ms]
-                        thrpt:  [5,720 symbols/s]
-```
-
-**Improvement:** 52s → 88ms = **590x faster!**
-
----
-
-### 4. Flamegraph Analysis
-
-**Generate flamegraph:**
-```bash
-cargo flamegraph --bench symbol_collection
-```
-
-**Findings from flamegraph:**
-1. **30% time in JSON parsing** → Switch to `simd-json` (10% faster)
-2. **20% time in HTTP connection setup** → Reuse connection pool (15% faster)
-3. **15% time in allocations** → Use `SmallVec` for small collections (5% faster)
-
-**Total improvement:** 30% faster after flamegraph-driven optimizations
-
----
-
-### 5. Memory Profiling
-
-**Before optimization:**
-```
-Peak memory: 20.4 GB (Python/Pandas equivalent)
-Allocations: 2.4M allocations/second
-```
-
-**After optimization (Polars columnar format):**
-```
-Peak memory: 2.4 GB (8x more efficient)
-Allocations: 180k allocations/second (13x fewer)
-```
-
-**Key changes:**
-- Row-based → Columnar format (Polars)
-- Eager evaluation → Lazy evaluation (LazyFrame)
-- Intermediate buffers → Zero-copy operations
-
----
-
-## Reproducibility
-
-### Environment Recording
-
-**Benchmark metadata:**
-```toml
-[benchmark.environment]
-os = "macOS 14.5"
-cpu = "Apple M2 Pro (8 cores)"
-ram = "16 GB"
-rust_version = "1.75.0"
-cargo_version = "1.75.0"
-
-[benchmark.config]
-warmup_time = "3s"
-measurement_time = "10s"
-sample_size = 100
-```
-
-**Record in benchmark output:**
-```rust
-fn bench_with_metadata(c: &mut Criterion) {
-    println!("Environment:");
-    println!("  OS: {}", std::env::consts::OS);
-    println!("  Arch: {}", std::env::consts::ARCH);
-    println!("  Cores: {}", num_cpus::get());
-
-    c.bench_function("my_benchmark", |b| {
-        // benchmark code
+pub async fn fetch_bounded(
+    client: &reqwest::Client,
+    base_url: &str,
+    symbols: &[String],
+    limit: &Semaphore,
+) -> Vec<Result<Quote, FetchError>> {
+    let requests = symbols.iter().map(|symbol| async move {
+        // The permit is held until the end of this block.
+        let _permit = limit.acquire().await?;
+        fetch_quote(client, base_url, symbol).await
     });
+    join_all(requests).await
 }
 ```
 
----
+All requests are started, and the semaphore decides how many are in flight at once. Because the semaphore is passed in, one limit can cover every caller in the program, which is what an API's rate limit applies to. The number of permits is itself a parameter to measure: too few leave time on the table, too many are answered with rejections and retries.
 
-### Versioned Results
+**Change 2: a cache with a time to live.**
 
-**Store benchmark results in repo:**
-```
-benchmarks/
-├── 2025-11-01_baseline.json
-├── 2025-11-05_parallel.json
-├── 2025-11-10_cached.json
-└── 2025-11-14_optimized.json
-```
+```rust
+use std::{fs, io, path::Path, time::Duration};
 
-**Compare over time:**
-```bash
-cargo bench --save-baseline main
-git checkout feature-branch
-cargo bench --baseline main
-```
-
----
-
-## CI Performance Gates
-
-### GitHub Actions Workflow
-
-```yaml
-name: Performance Regression Check
-
-on: [pull_request]
-
-jobs:
-  benchmark:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
-
-      - name: Run benchmarks (main)
-        run: |
-          git checkout main
-          cargo bench --bench symbol_collection -- --save-baseline main
-
-      - name: Run benchmarks (PR)
-        run: |
-          git checkout ${{ github.head_ref }}
-          cargo bench --bench symbol_collection -- --baseline main
-
-      - name: Check for regressions
-        run: |
-          # Fail if p95 latency increased by >10%
-          python scripts/check_regression.py --threshold 0.10
+/// True when the file exists and was modified less than `ttl` ago.
+fn is_fresh(path: &Path, ttl: Duration) -> io::Result<bool> {
+    let modified = match fs::metadata(path) {
+        Ok(metadata) => metadata.modified()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // A modification time in the future, after a clock change, counts as stale.
+    Ok(modified.elapsed().is_ok_and(|age| age < ttl))
+}
 ```
 
-**Regression detection:**
-```python
-# scripts/check_regression.py
-import json
-import sys
+A step asks `is_fresh` first and reads the file when the answer is yes.
 
-def check_regression(baseline, current, threshold=0.10):
-    baseline_p95 = baseline['p95']
-    current_p95 = current['p95']
+A cache changes what is being measured. The run after it is not a faster version of the same work, it is a run in which the work was not done. Both numbers are worth having, and they must not be mixed: the cold number says how fast the code is, the warm number says how well the cache is designed.
 
-    regression = (current_p95 - baseline_p95) / baseline_p95
-
-    if regression > threshold:
-        print(f"❌ Performance regression: {regression*100:.1f}%")
-        print(f"   Baseline p95: {baseline_p95:.2f}ms")
-        print(f"   Current p95:  {current_p95:.2f}ms")
-        sys.exit(1)
-    else:
-        print(f"✅ No regression: {regression*100:.1f}%")
-        sys.exit(0)
-```
+I give no figures for these three versions. They are illustrations, and what each step gains depends on the API and on the network. The measured case is the next section.
 
 ---
 
-## Communication: Benchmark Reports
+## 3. Worked example: the TTAPI pipeline
 
-### Internal Report (Engineering Team)
+TTAPI's data pipeline is network-bound for most of its phases, so it is measured end to end. The program times each step and prints the duration. Two runs were recorded on 2025-11-13 on an Apple M1 Pro (8 cores, 16 GB RAM): the first from an empty cache, the second 55 seconds after the first had finished.
 
-```markdown
-## Performance Benchmark Report — Symbol Collection Optimization
+| Phase | First run (empty cache) | Second run (warm cache) |
+|---|---|---|
+| Session setup | 1.9 s | 2.0 s |
+| Core data | 6.3 s | 93 ms |
+| Symbol data for 507 symbols | 25.2 s | 85 ms |
+| End-of-day history, 29.25 million rows | 2 m 26.7 s | 4.0 s |
+| Final quotes | 1.7 s | 1.7 s |
+| **Whole run** | **3 m 2 s** | **7.86 s** |
 
-**Date:** 2025-11-14
-**Branch:** feature/parallel-collection
-**Baseline:** main (commit abc123)
+The [method page](../performance-benchmarks.md) has the timing of every step and the derivation of each figure. Three things can be read from the table, and none of them was visible before the numbers existed:
 
-### Summary
-- ✅ 48x faster than baseline (2,535s → 52s)
-- ✅ 8x more memory efficient (20.4 GB → 2.4 GB)
-- ✅ No regressions in other benchmarks
-
-### Detailed Results
-
-| Metric | Baseline | Optimized | Change |
-|--------|----------|-----------|--------|
-| **Latency (p50)** | 2,535s | 52s | **-98%** |
-| **Latency (p95)** | 2,580s | 54s | **-98%** |
-| **Throughput** | 0.20 symbols/s | 9.67 symbols/s | **+4,735%** |
-| **Memory (peak)** | 20.4 GB | 2.4 GB | **-88%** |
-| **Allocations** | 2.4M/s | 180k/s | **-93%** |
-
-### Flamegraph Analysis
-- 30% time in JSON parsing → Optimized with simd-json
-- 20% time in HTTP setup → Connection pool reuse
-- 15% time in allocations → SmallVec for small collections
-
-### Next Steps
-- [ ] Add caching layer (estimated 590x speedup)
-- [ ] Optimize Parquet I/O (estimated 2x speedup)
-- [ ] Profile dxFeed WebSocket (unknown potential)
-```
+- **The warm run measures the cache.** 23x is the ratio between doing the work and finding it done.
+- **The warm run has a floor.** Session setup, loading the 2.69 GB snapshot and the final quotes happen in every run. Together they are 7.7 of the 7.86 seconds. The cached steps themselves take under 0.2 s, so there is nothing left to gain there.
+- **The cold run is end-of-day history.** That phase is about 80 percent of the 3 m 2 s. Inside it, the CSV import (27.7 million rows in 63 s, about 439,000 rows a second) is local work and the dxFeed complement (another 63 s) is network work. Those are two different problems.
 
 ---
 
-### External Report (Portfolio/Resume)
+## 4. Profile before changing code
 
-```markdown
-## TTAPI Performance Highlights
-
-**23x faster** end-to-end pipeline with intelligent caching
-- Cold run: 3m 2s
-- Cached run: 7.8s
-
-**438,000 rows/second** data import throughput
-- 27.6M rows imported in 63 seconds
-- Parallel CSV parsing with rayon
-
-**8x more memory efficient** than Python/Pandas
-- 2.4 GB vs. 20+ GB for equivalent workload
-- Polars columnar format with zero-copy operations
-```
-
----
-
-## Tools & Techniques
-
-### Benchmarking Tools
-
-1. **Criterion** — Statistical benchmarking with regression detection
-2. **Divan** — Fast benchmarking with minimal overhead
-3. **cargo-flamegraph** — CPU profiling with flamegraphs
-4. **perf** — Linux performance analysis
-5. **Instruments** — macOS profiling (Time Profiler, Allocations)
-
-### Profiling Commands
+A benchmark says how long. A profile says where. Changing code without the second is guessing.
 
 ```bash
-# CPU profiling (flamegraph)
-cargo flamegraph --bench symbol_collection
+# CPU profile of a Criterion benchmark as a flamegraph
+cargo flamegraph --bench parse_closes -- --bench
 
-# Memory profiling (valgrind)
-valgrind --tool=massif target/release/ttapi
-
-# System calls (strace)
-strace -c target/release/ttapi
-
-# Tokio console (async profiling)
-RUSTFLAGS="--cfg tokio_unstable" cargo run --features tokio-console
+# Peak memory of a whole run: "maximum resident set size" in the output
+/usr/bin/time -l ./target/release/my-program    # macOS
+/usr/bin/time -v ./target/release/my-program    # Linux, GNU time
 ```
 
----
+For allocations, a heap profiler such as `dhat` or heaptrack shows which call sites allocate. For async code, `tokio-console` shows tasks that are slow to be polled.
 
-## Results in TTAPI
-
-**Performance as a feature:**
-- ✅ 23x faster end-to-end pipeline
-- ✅ 438,000 rows/second throughput
-- ✅ 8x more memory efficient
-- ✅ Zero performance regressions in 3+ months
-
-**Development velocity:**
-- ✅ Benchmarks catch regressions in CI
-- ✅ Flamegraphs guide optimization efforts
-- ✅ Clear metrics for stakeholder communication
-- ✅ Confidence in production deployments
+A profile is evidence for one build on one input. I write down the finding and the change it led to, and then run the benchmark again, because a hot spot in a flamegraph is a hypothesis until the timing confirms it.
 
 ---
 
-## Summary
+## 5. Make the run repeatable
 
-**Bench-first development requires:**
+A number is useful later only when the run behind it can be described exactly. I record:
 
-1. **Harness first** — Set up benchmarking before optimization
-2. **Measure baseline** — Know where you're starting from
-3. **Optimize systematically** — Parallelize, cache, profile
-4. **Prevent regressions** — CI gates with threshold checks
-5. **Communicate clearly** — Throughput, latency, memory
+- the hardware and the operating system
+- the toolchain (`rustc -Vv`) and the build profile
+- the commit
+- the input: which data, how much of it, and the state of the cache
+- how many runs were made and which one is reported
+- the raw output, unedited
 
-**The result:** Performance is a measurable, improvable feature—not a hope.
+For a microbenchmark Criterion keeps most of this under `target/criterion`. For an end-to-end run the program's own output is the record, so it is worth making that output complete.
 
----
-
-## Additional Resources
-
-- [Performance Benchmarks](../performance-benchmarks.md) — Detailed TTAPI performance data
-- [Architecture Deep Dive](../architecture-deep-dive.md) — How architecture enables performance
-- [Why Rust?](../why-rust.md) — Performance comparison with Python/C++/Go
+The TTAPI runs above show both sides. The output carries the version, the build date and the timing of every step, and the runs were recorded on video. They are also one run each, on live data sources, without a figure for memory. The method page says so under its limits.
 
 ---
 
-**Copyright © 2025 SKY, LLC. All rights reserved.**
+## 6. Guard against regressions
+
+Criterion can compare a run against a saved baseline.
+
+```bash
+git switch main
+cargo bench --bench parse_closes -- --save-baseline main
+
+git switch my-change
+cargo bench --bench parse_closes -- --baseline main
+```
+
+The second run reports the change for each benchmark and says whether it is outside the noise.
+
+This is reliable on a quiet machine of my own. On shared CI runners the noise between two runs can be larger than the regression that the gate is meant to catch, so a timing gate there needs a generous threshold or a dedicated runner. A benchmark that counts instructions instead of measuring time is the alternative for CI.
+
+---
+
+## 7. Report the number with its method
+
+A performance figure that leaves the team should carry:
+
+- the number and its unit
+- what was run, on which input
+- the machine and the date
+- how often it was run
+- how the figure was derived from the raw output
+- what was not measured
+
+The last point is the one most often left out. A cold run and a warm run are two measurements. A comparison with another tool is a measurement only when the other tool was run on the same work. A figure without its method is a claim.
+
+---
+
+## Tools
+
+- [Criterion](https://crates.io/crates/criterion): statistical microbenchmarks, saved baselines
+- [Divan](https://crates.io/crates/divan): microbenchmarks with little setup
+- [cargo-flamegraph](https://github.com/flamegraph-rs/flamegraph): CPU profiles
+- Instruments on macOS and `perf` on Linux: sampling profilers
+- [tokio-console](https://github.com/tokio-rs/console): a live view of async tasks
+
+---
+
+## More
+
+- [How the TTAPI numbers were measured](../performance-benchmarks.md)
+- [TTAPI architecture](../architecture-deep-dive.md)
+- [Panic-Free Rust APIs](panic-free-rust-apis.md)
+
+---
+
+## Contact
+
+**Robert Nio**, Senior Rust Engineer
+[GitHub](https://github.com/githubrobbi) · [LinkedIn](https://www.linkedin.com/in/robert-nio-46029a/)
+
+---
+
+The examples on this page were written for it. The TTAPI source code is private and none of it appears here.
+
+Copyright © 2025-2026 SKY, LLC. All rights reserved.
