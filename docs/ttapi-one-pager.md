@@ -14,7 +14,7 @@ TTAPI is the Rust workspace that my own trading firm, SKY, LLC, runs on. It coll
 
 ## In short
 
-- It began as the replacement for a Python workflow of mine that took about two hours over roughly 1.3 million option contracts. The multithreaded Rust and Polars engine does that work in under a second. That comparison comes from my own use and was not recorded; everything under "Measured" was.
+- Its multithreaded analytics engine began in 2022 as my rewrite of a Python and pandas run that took about two hours over more than a million option prices. With a better algorithm and Polars the Rust version took about five minutes at first and under a second after refinement. That comparison comes from my own use and was not recorded; everything under "Measured" was.
 - The whole data pipeline runs in 3 m 2 s from an empty cache and in 7.86 s from a warm one, on a laptop.
 - End-of-day history is imported at about 439,000 rows a second (27.7 million rows).
 - Market data is collected with a bounded number of requests in flight, held by a semaphore, and failures are counted for each endpoint by its own circuit breaker.
